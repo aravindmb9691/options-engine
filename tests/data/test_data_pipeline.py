@@ -159,6 +159,27 @@ def test_rate_limiter_spaces_requests() -> None:
     assert slept == [0.75, 0.75]
 
 
+def test_rate_limiter_slows_down_when_throttled_and_recovers() -> None:
+    lim = RateLimiter(
+        1.0, 0.0, clock=lambda: 0.0, sleep=lambda s: None, max_interval=4.0, recover_after=2
+    )
+    lim.throttled()
+    lim.throttled()
+    lim.throttled()
+    assert lim.interval == 4.0  # capped
+    for _ in range(4):
+        lim.succeeded()
+    assert lim.interval == 1.0  # back to base after successes
+
+
+def test_client_backs_off_interval_on_429(fake_nse: FakeNse) -> None:
+    fake_nse.route("/f.csv", (429, b""), (200, b"ok"))
+    client = fake_nse.client()
+    client.limiter.max_interval = 8.0
+    client.get("https://x/f.csv")
+    assert client.limiter.interval > 0
+
+
 def test_sessions_skip_weekends_but_keep_special_sessions() -> None:
     days = list(sessions(date(2020, 1, 31), date(2020, 2, 3)))
     assert days == [date(2020, 1, 31), date(2020, 2, 1), date(2020, 2, 3)]  # budget Saturday

@@ -111,6 +111,16 @@ def test_attach_underlying_falls_back_to_nse_price() -> None:
     assert (out["underlying_close"] == out["underlying_close_nse"]).all()
 
 
+def test_literal_na_series_is_not_missing() -> None:
+    raw = read_csv_bytes(
+        b"SYMBOL,SERIES,OPEN,HIGH,LOW,CLOSE,LAST,PREVCLOSE,TOTTRDQTY,TOTTRDVAL,TIMESTAMP,TOTALTRADES,ISIN,\n"
+        b"NHAI,NA,1172.9,1172.9,1170,1171.87,1172.4,1168.8,2498,2924172.77,02-JAN-2018,33,INE906B07EJ8,\n"
+    )
+    cm = nse_cm.parse_old(raw)
+    assert cm["series"].tolist() == ["NA"]
+    schemas.EQUITY_EOD.validate(cm)
+
+
 @pytest.mark.parametrize(
     "mutate",
     [

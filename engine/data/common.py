@@ -104,7 +104,11 @@ def read_csv_bytes(body: bytes) -> pd.DataFrame:
         with zipfile.ZipFile(io.BytesIO(body)) as z:
             name = next(n for n in z.namelist() if n.lower().endswith(".csv"))
             body = z.read(name)
-    df = pd.read_csv(io.BytesIO(body), skipinitialspace=True)
+    # Only blanks and "-" are missing: NSE uses the literal series code "NA" (bonds), which
+    # pandas would otherwise turn into NaN.
+    df = pd.read_csv(
+        io.BytesIO(body), skipinitialspace=True, keep_default_na=False, na_values=["", "-"]
+    )
     df.columns = df.columns.str.strip()
     return df.loc[:, ~df.columns.str.startswith("Unnamed")]
 

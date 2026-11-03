@@ -10,6 +10,7 @@ paths:
 http:
   user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
   min_interval_s: 1.0            # polite: <= 1 request/second. TODO(verify) NSE's tolerated rate
+  max_interval_s: 16.0           # adaptive slowdown cap when NSE throttles (403/429/5xx)
   jitter_s: 0.3
   timeout_s: 30
   max_retries: 5

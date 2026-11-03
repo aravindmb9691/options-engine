@@ -21,7 +21,11 @@ class FetchError(RuntimeError):
 
 
 class RateLimiter:
-    """At most one request per `min_interval` seconds (+ random jitter)."""
+    """At most one request per `interval` seconds (+ random jitter).
+
+    Adaptive: `throttled()` doubles the interval (up to `max_interval`) when the server pushes
+    back (403/429/5xx); every `recover_after` consecutive successes halve it back toward the base.
+    """
 
     def __init__(
         self,
@@ -29,8 +33,14 @@ class RateLimiter:
         jitter: float = 0.0,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
+        max_interval: float | None = None,
+        recover_after: int = 20,
     ) -> None:
         self.min_interval = min_interval
+        self.interval = min_interval
+        self.max_interval = max_interval if max_interval is not None else min_interval
+        self.recover_after = recover_after
+        self._ok_streak = 0
         self.jitter = jitter
         self.clock = clock
         self.sleep = sleep
@@ -38,10 +48,23 @@ class RateLimiter:
 
     def wait(self) -> None:
         if self._last is not None:
-            gap = self.min_interval + random.uniform(0, self.jitter) - (self.clock() - self._last)
+            gap = self.interval + random.uniform(0, self.jitter) - (self.clock() - self._last)
             if gap > 0:
                 self.sleep(gap)
         self._last = self.clock()
+
+    def throttled(self) -> None:
+        self._ok_streak = 0
+        new = min(self.max_interval, max(self.interval, 0.5) * 2)
+        if new > self.interval:
+            log.warning("nse_slowing_down", interval_s=new)
+        self.interval = new
+
+    def succeeded(self) -> None:
+        self._ok_streak += 1
+        if self._ok_streak >= self.recover_after and self.interval > self.min_interval:
+            self.interval = max(self.min_interval, self.interval / 2)
+            self._ok_streak = 0
 
 
 class NseClient:
@@ -55,7 +78,13 @@ class NseClient:
         c = cfg or data_cfg()["http"]
         self.cfg = c
         self.sleep = sleep
-        self.limiter = RateLimiter(c["min_interval_s"], c["jitter_s"], clock, sleep)
+        self.limiter = RateLimiter(
+            c["min_interval_s"],
+            c["jitter_s"],
+            clock,
+            sleep,
+            max_interval=c.get("max_interval_s", c["min_interval_s"]),
+        )
         self.http = httpx.Client(
             transport=transport,
             timeout=c["timeout_s"],
@@ -114,8 +143,11 @@ class NseClient:
                 if api and r.content.lstrip()[:1] == b"<":
                     last = "html"
                     continue
+                self.limiter.succeeded()
                 return r.content
             last = str(r.status_code)
+            if r.status_code in retry_statuses:
+                self.limiter.throttled()
             if r.status_code not in retry_statuses and r.status_code != 401:
                 break
         raise FetchError(f"GET {url} failed: {last}")
