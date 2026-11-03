@@ -1,0 +1,239 @@
+"""15-minute option-chain snapshot logger (Kite Connect) -> chain_snapshots.
+
+Kite serves no history for expired options, so we log our own: nearest N expiries,
+ATM +/- K strikes, for the point-in-time universe + NIFTY. Read-only: quote/ltp/instruments
+only, never orders.
+
+Until the Kite Connect plan and a daily access token exist this is a clean no-op (exit 0,
+one clear log line): missing kiteconnect, missing KITE_API_KEY / KITE_ACCESS_TOKEN, market
+closed, or Kite refusing market data (PermissionException / TokenException). The token is
+never logged.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from typing import Any
+
+import pandas as pd
+
+from engine import config
+from engine.data import schemas
+from engine.data import universe as universe_mod
+from engine.data.common import IST, data_cfg, special_sessions
+from engine.data.store import Store
+from engine.log import get_logger
+
+log = get_logger(__name__)
+
+KITE_DATA_REFUSED = {"PermissionException", "TokenException"}
+NOT_AVAILABLE = "Kite Connect market data not available"
+
+
+class KiteUnavailable(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class SnapshotResult:
+    status: str  # ok | skipped
+    reason: str = ""
+    rows: int = 0
+
+
+def make_kite() -> Any:
+    try:
+        from kiteconnect import KiteConnect
+    except ImportError as e:
+        raise KiteUnavailable("kiteconnect not installed (uv sync --extra broker)") from e
+    key, token = os.environ.get("KITE_API_KEY"), os.environ.get("KITE_ACCESS_TOKEN")
+    if not key or not token:
+        raise KiteUnavailable(
+            "KITE_API_KEY / KITE_ACCESS_TOKEN not set (Connect plan + daily login)"
+        )
+    kite = KiteConnect(api_key=key)
+    kite.set_access_token(token)
+    return kite
+
+
+def market_open(now: datetime, holidays: set[date] | frozenset[date] = frozenset()) -> bool:
+    hours = config.load("market")["trading_hours"]
+    d = now.astimezone(IST)
+    if d.date() in holidays or (d.weekday() >= 5 and d.date() not in special_sessions()):
+        return False
+    t = d.strftime("%H:%M")
+    return bool(hours["open"] <= t <= hours["close"])
+
+
+def slot(now: datetime, every_minutes: int) -> datetime:
+    d = now.astimezone(IST).replace(second=0, microsecond=0)
+    return d - timedelta(minutes=d.minute % every_minutes)
+
+
+def underlyings(store: Store, today: date) -> list[str]:
+    c = data_cfg()
+    u = universe_mod.latest(store, today)
+    names = list(u["symbol"]) if len(u) else list(c["snapshot"]["fallback_symbols"])
+    if not len(u):
+        log.warning("snapshot_no_universe", using=names)
+    extra = c["universe"]["always_include"] + c["snapshot"]["extra_underlyings"]
+    return list(dict.fromkeys([*extra, *names]))
+
+
+def spot_symbol(sym: str) -> str:
+    return data_cfg()["snapshot"]["kite_spot_symbols"].get(sym, f"NSE:{sym}")
+
+
+def select_contracts(
+    instruments: pd.DataFrame,
+    spots: dict[str, float],
+    today: date,
+    n_expiries: int,
+    strikes_each_side: int,
+) -> pd.DataFrame:
+    """Nearest `n_expiries` expiries, ATM +/- `strikes_each_side` strikes, CE and PE."""
+    opt = instruments[(instruments["segment"] == "NFO-OPT") & instruments["name"].isin(list(spots))]
+    opt = opt[pd.to_datetime(opt["expiry"]).dt.date >= today]
+    out = []
+    for (name, _), g in opt.groupby(["name", "expiry"]):
+        if (
+            g["expiry"].iloc[0]
+            not in sorted(opt.loc[opt["name"] == name, "expiry"].unique())[:n_expiries]
+        ):
+            continue
+        strikes = sorted(g["strike"].unique())
+        atm = min(range(len(strikes)), key=lambda i: abs(strikes[i] - spots[name]))
+        keep = strikes[max(0, atm - strikes_each_side) : atm + strikes_each_side + 1]
+        out.append(g[g["strike"].isin(keep)])
+    return pd.concat(out, ignore_index=True) if out else opt.iloc[0:0]
+
+
+def _batched_quotes(
+    kite: Any, keys: list[str], batch: int, min_interval: float, sleep: Callable[[float], None]
+) -> dict[str, Any]:
+    quotes: dict[str, Any] = {}
+    for i in range(0, len(keys), batch):
+        if i:
+            sleep(min_interval)
+        quotes.update(kite.quote(keys[i : i + batch]))
+    return quotes
+
+
+def _top(depth: dict[str, Any] | None, side: str) -> tuple[float | None, int | None]:
+    levels = (depth or {}).get(side) or []
+    if not levels or not levels[0].get("price"):
+        return None, None
+    return float(levels[0]["price"]), int(levels[0]["quantity"])
+
+
+def to_frame(
+    contracts: pd.DataFrame, quotes: dict[str, Any], spots: dict[str, float], ts: datetime
+) -> pd.DataFrame:
+    rows = []
+    for c in contracts.itertuples():
+        q = quotes.get(f"NFO:{c.tradingsymbol}")
+        if q is None:
+            continue
+        bid, bid_qty = _top(q.get("depth"), "buy")
+        ask, ask_qty = _top(q.get("depth"), "sell")
+        rows.append(
+            {
+                "ts": ts,
+                "symbol": c.name,
+                "expiry": pd.Timestamp(c.expiry),
+                "strike": float(c.strike),
+                "option_type": c.instrument_type,
+                "instrument_token": int(c.instrument_token),
+                "tradingsymbol": c.tradingsymbol,
+                "lot_size": int(c.lot_size),
+                "ltp": q.get("last_price"),
+                "bid": bid,
+                "ask": ask,
+                "bid_qty": bid_qty,
+                "ask_qty": ask_qty,
+                "volume": q.get("volume"),
+                "oi": q.get("oi"),
+                "underlying_ltp": spots.get(c.name),
+            }
+        )
+    return pd.DataFrame(rows, columns=list(schemas.CHAIN_SNAPSHOTS.columns))
+
+
+def load_instruments(kite: Any, store: Store, today: date) -> pd.DataFrame:
+    cache = store.paths.state / "kite" / f"instruments_NFO_{today:%Y-%m-%d}.parquet"
+    if cache.exists():
+        return pd.read_parquet(cache)
+    df = pd.DataFrame(kite.instruments("NFO"))
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(cache, index=False)
+    return df
+
+
+def snapshot_once(
+    store: Store,
+    *,
+    now: datetime | None = None,
+    kite: Any = None,
+    holidays: set[date] | frozenset[date] = frozenset(),
+    sleep: Callable[[float], None] = time.sleep,
+) -> SnapshotResult:
+    now = (now or datetime.now(IST)).astimezone(IST)
+    if not market_open(now, holidays):
+        return _skip("market closed")
+    try:
+        kite = kite or make_kite()
+    except KiteUnavailable as e:
+        return _skip(f"{NOT_AVAILABLE}: {e}")
+    c = data_cfg()["snapshot"]
+    ts = slot(now, c["every_minutes"])
+    try:
+        names = underlyings(store, now.date())
+        ltp = kite.ltp([spot_symbol(s) for s in names])
+        spots = {
+            s: float(ltp[spot_symbol(s)]["last_price"]) for s in names if spot_symbol(s) in ltp
+        }
+        contracts = select_contracts(
+            load_instruments(kite, store, now.date()),
+            spots,
+            now.date(),
+            c["expiries"],
+            c["strikes_each_side"],
+        )
+        keys = [f"NFO:{t}" for t in contracts["tradingsymbol"]]
+        quotes = _batched_quotes(kite, keys, c["quote_batch"], c["quote_min_interval_s"], sleep)
+    except Exception as e:
+        if type(e).__name__ in KITE_DATA_REFUSED:
+            return _skip(f"{NOT_AVAILABLE} (personal plan or expired token): {type(e).__name__}")
+        raise
+    df = to_frame(contracts, quotes, spots, ts)
+    n = store.write(
+        "chain_snapshots",
+        df,
+        part="day",
+        value=f"{ts:%Y-%m-%d}",
+        schema=schemas.CHAIN_SNAPSHOTS,
+        name=f"{ts:%H%M}",
+    )
+    log.info("snapshot_saved", ts=ts.isoformat(), underlyings=len(spots), rows=n)
+    return SnapshotResult("ok", rows=n)
+
+
+def _skip(reason: str) -> SnapshotResult:
+    log.info("snapshot_skipped", reason=reason)
+    return SnapshotResult("skipped", reason)
+
+
+def loop(store: Store, *, every_minutes: int | None = None) -> None:
+    """Snapshot at each aligned slot during market hours. Exits cleanly if Kite is unavailable."""
+    every = every_minutes or data_cfg()["snapshot"]["every_minutes"]
+    while True:
+        res = snapshot_once(store)
+        if res.status == "skipped" and res.reason.startswith(NOT_AVAILABLE):
+            return
+        now = datetime.now(IST)
+        nxt = slot(now, every) + timedelta(minutes=every)
+        time.sleep(max(1.0, (nxt - now).total_seconds()))

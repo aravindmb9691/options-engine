@@ -6,7 +6,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v3
-      - run: uv sync --extra dev
+      - run: uv sync --extra dev --extra data --extra tracking --extra broker
       - run: uv run ruff check .
       - run: uv run mypy engine/risk engine/execution
       - run: uv run pytest -q
