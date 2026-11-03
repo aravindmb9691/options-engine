@@ -1,0 +1,97 @@
+# Data pipeline config (M1). URLs live here so an NSE change is a one-line fix.
+# Formats and URLs below were checked against live NSE archives on 2026-11-03 unless marked TODO(verify).
+
+paths:
+  root: data                     # overridden by ENGINE_DATA_DIR
+  raw: raw                       # downloaded files, cached forever (re-parse never re-downloads)
+  parquet: parquet               # <table>/<part_key>=<value>/part.parquet
+  state: state                   # manifest.sqlite, rejects/, kite instrument cache
+
+http:
+  user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+  min_interval_s: 1.0            # polite: <= 1 request/second. TODO(verify) NSE's tolerated rate
+  jitter_s: 0.3
+  timeout_s: 30
+  max_retries: 5
+  backoff_base_s: 2.0
+  retry_statuses: [403, 429, 500, 502, 503, 504]
+  api_warmup_url: https://www.nseindia.com/   # sets cookies for /api/* (returns 403 itself but cookies still work)
+
+calendar:
+  # Weekday 404 = holiday / not published. Weekend sessions must be listed explicitly.
+  # TODO(verify) list of special weekend sessions (budget days, Muhurat, DR drills).
+  special_sessions: [2020-02-01, 2020-11-14, 2023-11-12, 2024-01-20, 2024-03-02, 2024-05-18, 2025-02-01]
+  recent_missing_retry_days: 3   # a 404 this recent is retried automatically (file may not be out yet)
+
+fo_bhavcopy:
+  # Old format exists up to 2024-07-05; UDiFF exists from 2024-01-01 (both checked).
+  # UDiFF carries lot size and underlying price, so it's preferred wherever it exists.
+  udiff_from: 2024-01-01
+  old_urls:
+    - https://nsearchives.nseindia.com/content/historical/DERIVATIVES/{yyyy}/{MON}/fo{dd}{MON}{yyyy}bhav.csv.zip
+  udiff_urls:
+    - https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{yyyymmdd}_F_0000.csv.zip
+
+cm_bhavcopy:
+  udiff_from: 2024-01-01         # old CM file: last seen 2024-07-05; UDiFF CM present 2024-07-05
+  old_urls:
+    - https://nsearchives.nseindia.com/content/historical/EQUITIES/{yyyy}/{MON}/cm{dd}{MON}{yyyy}bhav.csv.zip
+  udiff_urls:
+    - https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_{yyyymmdd}_F_0000.csv.zip
+  series: [EQ, BE]               # underlying close comes from these series (EQ preferred)
+
+indices:
+  urls:
+    - https://nsearchives.nseindia.com/content/indices/ind_close_all_{dd}{mm}{yyyy}.csv
+  vix_name: India VIX            # present in ind_close_all from 2018 (checked)
+
+# F&O index symbol -> ind_close_all "Index Name" (matched case-insensitively).
+# Unmapped index options get a null underlying_close and a warning.
+index_names:
+  NIFTY: Nifty 50
+  BANKNIFTY: Nifty Bank
+  FINNIFTY: Nifty Financial Services
+  MIDCPNIFTY: Nifty Midcap Select
+  NIFTYNXT50: Nifty Next 50
+  NIFTYIT: Nifty IT
+  NIFTYMID50: Nifty Midcap 50          # TODO(verify) name in 2018 files
+  NIFTYINFRA: Nifty Infrastructure     # TODO(verify)
+  NIFTYPSE: Nifty PSE                  # TODO(verify)
+  NIFTYCPSE: Nifty CPSE                # TODO(verify)
+
+banlist:
+  # The /content/fo/ path 404s; the archive path works back to 2018 (checked).
+  urls:
+    - https://nsearchives.nseindia.com/archives/fo/sec_ban/fo_secban_{dd}{mm}{yyyy}.csv
+  # File for trade date D is published after close on the previous trading day.
+  # TODO(verify) publication time; until then published_date = previous weekday/session.
+
+events:
+  board_meetings_url: https://www.nseindia.com/api/corporate-board-meetings?index=equities&from_date={from_ddmmyyyy}&to_date={to_ddmmyyyy}
+  announcements_url: https://www.nseindia.com/api/corporate-announcements?index=equities&from_date={from_ddmmyyyy}&to_date={to_ddmmyyyy}
+  # board-meetings filters by meeting date; fetched per calendar month. Recent months are re-fetched
+  # (new intimations arrive) and merged, never overwritten.
+  refetch_months_after_end: 1
+  forward_months: 2              # daily run also fetches this many future meeting months
+  results_regex: "(?i)result"
+  # Announcements are large (~400 KB/day); keep only results-related ones (filing time = results timing).
+  announcement_desc_regex: "(?i)(?:financial result|outcome of board meeting|integrated filing)"
+
+universe:
+  top_n: 50
+  always_include: [NIFTY]
+  index_symbols: [NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, NIFTYNXT50, NIFTYIT, NIFTYMID50, NIFTYINFRA, NIFTYPSE, NIFTYCPSE, FTSE100]
+
+snapshot:
+  every_minutes: 15
+  expiries: 2                    # nearest N expiries per underlying
+  strikes_each_side: 10          # ATM +/- N strikes
+  quote_batch: 500               # TODO(verify) Kite quote cap per call
+  quote_min_interval_s: 1.0      # TODO(verify) Kite quote rate limit
+  extra_underlyings: []          # e.g. [BANKNIFTY]
+  fallback_symbols: [RELIANCE, HDFCBANK, ICICIBANK, INFY, TCS, SBIN]   # used until a universe exists
+  kite_spot_symbols:             # underlying quote symbol on Kite
+    NIFTY: "NSE:NIFTY 50"
+    BANKNIFTY: "NSE:NIFTY BANK"
+    FINNIFTY: "NSE:NIFTY FIN SERVICE"
+    MIDCPNIFTY: "NSE:NIFTY MID SELECT"

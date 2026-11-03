@@ -10,6 +10,7 @@ kb/sources/*
 !kb/sources/.gitkeep
 data/raw/
 data/parquet/
+data/state/
 # python
 .venv/
 __pycache__/

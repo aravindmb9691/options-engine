@@ -28,3 +28,11 @@ charges:
     stamp_duty_buy_pct: 0.003
     gst_pct: 18.0                       # on brokerage + exchange + SEBI fees
   # - effective_from: 2026-05-01        # TODO(verify) add when confirmed
+
+trading_hours:            # IST, normal F&O session
+  open: "09:15"
+  close: "15:30"
+holidays:
+  # Discovered via bhavcopy 404s for history; the live snapshot logger uses NSE's holiday-master
+  # (FO segment, current year only): https://www.nseindia.com/api/holiday-master?type=trading
+  source: nse_holiday_master
