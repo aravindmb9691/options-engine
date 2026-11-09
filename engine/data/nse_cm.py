@@ -10,7 +10,14 @@ from datetime import date
 import pandas as pd
 
 from engine.data import schemas
-from engine.data.common import data_cfg, fmt_url, parse_date, read_csv_bytes, sha256
+from engine.data.common import (
+    data_cfg,
+    fmt_url,
+    parse_date,
+    parse_nse_dates,
+    read_csv_bytes,
+    sha256,
+)
 from engine.data.http import NseClient
 from engine.data.manifest import Outcome
 from engine.data.store import Store
@@ -19,7 +26,7 @@ from engine.data.store import Store
 def parse_old(raw: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(
         {
-            "date": pd.to_datetime(raw["TIMESTAMP"], format="%d-%b-%Y"),
+            "date": parse_nse_dates(raw["TIMESTAMP"]),
             "symbol": raw["SYMBOL"].str.strip(),
             "series": raw["SERIES"].str.strip(),
             "open": raw["OPEN"],

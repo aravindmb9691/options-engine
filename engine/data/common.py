@@ -115,3 +115,14 @@ def read_csv_bytes(body: bytes) -> pd.DataFrame:
 
 def sha256(body: bytes) -> str:
     return hashlib.sha256(body).hexdigest()
+
+
+def parse_nse_dates(s: pd.Series) -> pd.Series:
+    """'02-JAN-2018' or, in some old files, '13-Jul-20'. Fails loudly on anything else."""
+    s = s.astype(str).str.strip()
+    long = pd.to_datetime(s, format="%d-%b-%Y", errors="coerce")
+    short = pd.to_datetime(s, format="%d-%b-%y", errors="coerce")
+    out = long.fillna(short)
+    if out.isna().any():
+        raise ValueError(f"unparseable NSE dates: {s[out.isna()].unique()[:5].tolist()}")
+    return out

@@ -142,3 +142,16 @@ def test_options_schema_rejects(mutate) -> None:
     opt, _ = udiff_2024()
     with pytest.raises((pa.errors.SchemaErrors, pa.errors.SchemaError)):
         schemas.OPTIONS_EOD.validate(mutate(opt), lazy=True)
+
+
+def test_nse_dates_accept_two_digit_years() -> None:
+    from engine.data.common import parse_nse_dates
+
+    out = parse_nse_dates(pd.Series(["02-JAN-2018", "13-Jul-20", "25-Jan-2018"]))
+    assert out.tolist() == [
+        pd.Timestamp("2018-01-02"),
+        pd.Timestamp("2020-07-13"),
+        pd.Timestamp("2018-01-25"),
+    ]
+    with pytest.raises(ValueError):
+        parse_nse_dates(pd.Series(["2018/01/02"]))

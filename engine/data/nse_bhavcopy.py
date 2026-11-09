@@ -22,7 +22,14 @@ import numpy as np
 import pandas as pd
 
 from engine.data import schemas
-from engine.data.common import data_cfg, fmt_url, parse_date, read_csv_bytes, sha256
+from engine.data.common import (
+    data_cfg,
+    fmt_url,
+    parse_date,
+    parse_nse_dates,
+    read_csv_bytes,
+    sha256,
+)
 from engine.data.http import NseClient
 from engine.data.manifest import Outcome
 from engine.data.store import Store
@@ -59,11 +66,11 @@ def parse_old(raw: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     kind = df["INSTRUMENT"].map(OLD_KINDS)
     d = pd.DataFrame(
         {
-            "date": pd.to_datetime(df["TIMESTAMP"], format="%d-%b-%Y"),
+            "date": parse_nse_dates(df["TIMESTAMP"]),
             "symbol": df["SYMBOL"].str.strip(),
             "instrument": kind.str[0],
             "is_option": kind.str[1].astype(bool),
-            "expiry": pd.to_datetime(df["EXPIRY_DT"], format="%d-%b-%Y"),
+            "expiry": parse_nse_dates(df["EXPIRY_DT"]),
             "strike": df["STRIKE_PR"].astype(float),
             "option_type": df["OPTION_TYP"].str.strip(),
             "open": df["OPEN"],
