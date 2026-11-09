@@ -11,7 +11,7 @@ Branch: `m0-bootstrap` — remaining: verify `TODO(verify)` values, `pre-commit 
 
 ## M1 · Data pipeline (1–2 weeks)
 Branch: `m1-data`
-> Implement `engine/data/nse_bhavcopy.py`: download NSE F&O bhavcopy archives (both old and new formats), parse to a normalized options table (date, symbol, expiry, strike, type, OHLC, close, settle, OI, volume, underlying close), store as partitioned Parquet + Postgres. Idempotent, resumable, polite rate limiting, retries. Then add India VIX history, F&O ban list, and NSE board-meeting/results announcements keyed by announcement date. Validate every table with pandera schemas. Tests with small fixtures. Typer CLI: `--from --to`.
+> Implement `engine/data/nse_bhavcopy.py`: download NSE F&O bhavcopy archives (both old and new formats), parse to a normalized options table (date, symbol, expiry, strike, type, OHLC, close, settle, OI, volume, underlying close), store as partitioned Parquet (Postgres loaders deferred to M5/M9; DuckDB over Parquet for research). Idempotent, resumable, polite rate limiting, retries. Then add India VIX history, F&O ban list, and NSE board-meeting/results announcements keyed by announcement date. Validate every table with pandera schemas. Tests with small fixtures. Typer CLI: `--from --to`.
 
 > Add `engine/data/macro.py` (Brent, USDINR, aluminium/copper, US10Y, Nasdaq via yfinance/FRED) and `engine/data/journal.py` that imports my Zerodha P&L xlsx files from `data/journal/` into a trades table.
 
@@ -33,7 +33,7 @@ Branch: `m5-risk`
 
 ## M6 · Kite integration (1 week)
 Branch: `m6-kite`
-> Implement KiteBroker using kiteconnect: login URL + callback that stores the daily access token, positions/holdings/orders sync every 5 min, live option chain, order placement only via an approved proposal id and only when TRADING_MODE=live. Secrets from env/OCI Vault. Never log tokens.
+> Implement KiteBroker using kiteconnect: login URL + callback that stores the daily access token, positions/holdings/orders sync every 5 min, live option chain, order placement only via an approved proposal id and only when TRADING_MODE=live. Secrets from env (root-only `.env` / Docker secrets). Never log tokens.
 
 ## M7 · UI + Telegram (1–2 weeks)
 Branch: `m7-ui`
@@ -49,7 +49,7 @@ Branch: `m8b-rag`
 
 ## M9 · Deploy (2–3 days)
 Branch: `m9-deploy`
-> docker-compose (api, worker, postgres, bot) for linux/arm64, OCI cloud-init bootstrap (Ubuntu 24.04 on VM.Standard.A1.Flex, 4 OCPU / 24 GB), reserved public IP, VCN security list with no public inbound ports except SSH from my IP, Cloudflare Tunnel (cloudflared container) for app.<domain> behind Cloudflare Access, public portfolio site on Cloudflare Pages (`site/` folder, static), 4 GB swap, Postgres memory limits, nightly pg_dump to OCI Object Storage (keep 14 days, stay < 20 GB), health check + Telegram alert on job failure, OCI budget alert. Because the box has 24 GB RAM, backfills and backtests may run here overnight too.
+> docker-compose (api, worker, postgres, bot), multi-arch images, Hostinger VPS bootstrap script (Ubuntu 24.04: Docker, ufw, unattended-upgrades, non-root user), dedicated IPv4 whitelisted in Kite, firewall with no public inbound ports except SSH from my IP / Tailscale, Cloudflare Tunnel (cloudflared container) for app.<domain> behind Cloudflare Access, public portfolio site on Cloudflare Pages (`site/` folder, static), 4 GB swap, Postgres memory limits, nightly pg_dump to off-box storage (keep 14 days), health check + Telegram alert on job failure. Size swap/Postgres limits to the VPS plan; heavy backfills/backtests run on the Mac unless the plan has headroom.
 
 ## Then
 3 months paper trading → live at half size with approvals → enable auto safety exits only.
