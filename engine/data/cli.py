@@ -8,11 +8,15 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import date
+from pathlib import Path
 
+import pandas as pd
 import typer
 
 from engine.data import (
+    journal,
     kite_chain,
+    macro,
     nse_banlist,
     nse_bhavcopy,
     nse_cm,
@@ -34,6 +38,8 @@ FROM = typer.Option(..., "--from", help="Start date YYYY-MM-DD")
 TO = typer.Option(None, "--to", help="End date YYYY-MM-DD (default: today IST)")
 FORCE = typer.Option(False, "--force", help="Re-fetch keys already marked ok")
 RETRY_MISSING = typer.Option(False, "--retry-missing", help="Re-try keys that were 404")
+SERIES = typer.Option(None, "--series", help="Only these macro series (e.g. BRENT)")
+FILES = typer.Argument(None, help="Zerodha P&L xlsx exports (default: data/journal/*.xlsx)")
 
 DAILY: dict[str, Callable[[date, NseClient, Store], Outcome]] = {
     "indices": nse_indices.ingest_day,
@@ -151,10 +157,36 @@ def backfill(
     ]
     if not skip_events:
         stats += _events(s, e, False, retry_missing)
-    store, _ = _ctx()
+    store, manifest = _ctx()
+    stats.append(macro.ingest(store, manifest, s, e))
     nse_bhavcopy.build_options(store, s, e)
     universe.build(store, s, e)
     _exit(stats)
+
+
+@app.command("macro")
+def macro_cmd(
+    start: str = FROM,
+    end: str | None = TO,
+    series: list[str] = SERIES,
+) -> None:
+    """Brent, USDINR, aluminium, copper, Nasdaq (yfinance) + US10Y (FRED) -> macro."""
+    store, manifest = _ctx()
+    _exit([macro.ingest(store, manifest, *_range(start, end), only=series or None)])
+
+
+@app.command("journal")
+def journal_cmd(files: list[Path] = FILES) -> None:
+    """Import Zerodha Console F&O P&L exports into journal_trades and print a summary."""
+    store, _ = _ctx()
+    paths = files or sorted(Path("data/journal").glob("*.xlsx"))
+    if not paths:
+        typer.echo("no xlsx files in data/journal")
+        raise typer.Exit(1)
+    n = journal.save(store, list(paths))
+    legs = pd.concat([journal.read_pnl_xlsx(f) for f in paths], ignore_index=True)
+    typer.echo(f"saved {n} legs from {len(paths)} files")
+    typer.echo(journal.summary(journal.to_positions(legs)))
 
 
 @app.command()

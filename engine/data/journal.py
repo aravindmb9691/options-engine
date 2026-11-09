@@ -1,6 +1,7 @@
 """Import Zerodha Console F&O P&L exports (xlsx) and group legs into positions.
 
-Usage: python -m engine.data.journal data/journal/*.xlsx
+Usage: python -m engine.data.journal data/journal/*.xlsx      (print summary)
+       python -m engine.data journal data/journal/*.xlsx      (save to journal_trades)
 """
 
 from __future__ import annotations
@@ -11,11 +12,19 @@ from pathlib import Path
 
 import pandas as pd
 
+from engine.data import schemas
+from engine.data.store import Store
+
 SYMBOL_RE = re.compile(r"^([A-Z&\-]+?)(\d{2})([A-Z]{3})([\d.]+)(CE|PE)$")
 COLS = {
-    "Symbol": "symbol", "Quantity": "qty", "Buy Value": "buy_value",
-    "Sell Value": "sell_value", "Realized P&L": "realized_pnl",
-    "Open Quantity": "open_qty", "Open Value": "open_value", "Unrealized P&L": "unrealized_pnl",
+    "Symbol": "symbol",
+    "Quantity": "qty",
+    "Buy Value": "buy_value",
+    "Sell Value": "sell_value",
+    "Realized P&L": "realized_pnl",
+    "Open Quantity": "open_qty",
+    "Open Value": "open_value",
+    "Unrealized P&L": "unrealized_pnl",
 }
 
 
@@ -41,13 +50,17 @@ def read_pnl_xlsx(path: str | Path) -> pd.DataFrame:
 
 
 def to_positions(legs: pd.DataFrame) -> pd.DataFrame:
-    g = legs.groupby(["underlying", "expiry"]).agg(
-        types=("option_type", lambda s: "+".join(sorted(set(s)))),
-        legs=("option_type", "size"),
-        cost=("cost", "sum"),
-        ce_cost=("cost", lambda s: s[legs.loc[s.index, "option_type"] == "CE"].sum()),
-        pnl=("pnl", "sum"),
-    ).reset_index()
+    g = (
+        legs.groupby(["underlying", "expiry"])
+        .agg(
+            types=("option_type", lambda s: "+".join(sorted(set(s)))),
+            legs=("option_type", "size"),
+            cost=("cost", "sum"),
+            ce_cost=("cost", lambda s: s[legs.loc[s.index, "option_type"] == "CE"].sum()),
+            pnl=("pnl", "sum"),
+        )
+        .reset_index()
+    )
     g["kind"] = g["types"].map({"CE+PE": "strangle", "CE": "long_call", "PE": "long_put"})
     g["ce_share"] = (g["ce_cost"] / g["cost"]).round(2)
     g["ret_pct"] = (g["pnl"] / g["cost"] * 100).round(1)
@@ -62,8 +75,27 @@ def summary(pos: pd.DataFrame) -> dict[str, float]:
         "total_pnl": round(float(pos["pnl"].sum())),
         "avg_cost": round(float(pos["cost"].mean())),
         "top_underlying_cost_share": round(
-            float(pos.groupby("underlying")["cost"].sum().max() / pos["cost"].sum()), 2),
+            float(pos.groupby("underlying")["cost"].sum().max() / pos["cost"].sum()), 2
+        ),
     }
+
+
+def to_trades(legs: pd.DataFrame) -> pd.DataFrame:
+    """Leg rows in the `journal_trades` table shape (expiry month as YYYY-MM)."""
+    out = legs.assign(expiry_month=legs["expiry"].astype(str))
+    return out[list(schemas.JOURNAL_TRADES.columns)].reset_index(drop=True)
+
+
+def save(store: Store, files: list[str | Path]) -> int:
+    """Write one `journal_trades` partition per export file (re-import replaces it)."""
+    n = 0
+    for f in files:
+        trades = to_trades(read_pnl_xlsx(f))
+        key = re.sub(r"[^A-Za-z0-9_.-]", "_", Path(f).stem)
+        n += store.write(
+            "journal_trades", trades, part="src", value=key, schema=schemas.JOURNAL_TRADES
+        )
+    return n
 
 
 if __name__ == "__main__":

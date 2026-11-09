@@ -206,3 +206,42 @@ CHAIN_SNAPSHOTS = pa.DataFrameSchema(
     strict=True,
     coerce=True,
 )
+
+MACRO = pa.DataFrameSchema(
+    {
+        "date": Column(DATE),
+        "series": Column(str),
+        "open": Column(float, nullable=True),
+        "high": Column(float, nullable=True),
+        "low": Column(float, nullable=True),
+        "close": Column(float),
+        "source": Column(str, Check.isin(["yfinance", "fred"])),
+        "available_date": Column(DATE),  # join on available_date <= t
+    },
+    checks=[Check(lambda df: df["available_date"] > df["date"], error="available before close")],
+    unique=["series", "date"],
+    strict=True,
+    coerce=True,
+)
+
+JOURNAL_TRADES = pa.DataFrameSchema(
+    {
+        "symbol": Column(str),
+        "underlying": Column(str),
+        "expiry_month": Column(str, Check.str_matches(r"^\d{4}-\d{2}$")),
+        "strike": Column(float, _pos),
+        "option_type": Column(str, Check.isin(["CE", "PE"])),
+        "qty": Column(float),
+        "buy_value": Column(float),
+        "sell_value": Column(float),
+        "realized_pnl": Column(float),
+        "open_qty": Column(float, nullable=True),
+        "open_value": Column(float),
+        "unrealized_pnl": Column(float),
+        "cost": Column(float),
+        "pnl": Column(float),
+        "source": Column(str),
+    },
+    strict=True,
+    coerce=True,
+)

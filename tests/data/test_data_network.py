@@ -56,3 +56,13 @@ def test_board_meetings_live(client: NseClient, store: Store) -> None:
 
 def test_announcements_live(client: NseClient, store: Store) -> None:
     assert nse_events.ingest_announcements_day(date(2018, 1, 12), client, store).rows
+
+
+def test_macro_live(store: Store) -> None:
+    from engine.data import macro
+    from engine.data.manifest import Manifest
+
+    m = Manifest(store.paths.state / "manifest.sqlite")
+    s = macro.ingest(store, m, date(2018, 1, 1), date(2018, 1, 31))
+    assert (s.ok, s.error) == (6, 0)
+    assert store.read("macro").groupby("series").size().min() >= 15

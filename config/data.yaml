@@ -96,3 +96,16 @@ snapshot:
     BANKNIFTY: "NSE:NIFTY BANK"
     FINNIFTY: "NSE:NIFTY FIN SERVICE"
     MIDCPNIFTY: "NSE:NIFTY MID SELECT"
+
+macro:
+  # available_lag_days: calendar days after `date` when the value is known in India before the
+  # NSE open (no look-ahead: features at t use rows with available_date <= t).
+  # US closes land ~02:30 IST next day -> 1; FRED posts DGS10 next US afternoon -> 2.
+  fred_url: https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}&cosd={start}&coed={end}
+  series:
+    BRENT:     {source: yfinance, ticker: "BZ=F", available_lag_days: 1}
+    USDINR:    {source: yfinance, ticker: "INR=X", available_lag_days: 1}   # TODO(verify) bar timing (UTC day)
+    ALUMINIUM: {source: yfinance, ticker: "ALI=F", available_lag_days: 1}   # COMEX; LME not free
+    COPPER:    {source: yfinance, ticker: "HG=F", available_lag_days: 1}    # COMEX, USD/lb
+    NASDAQ:    {source: yfinance, ticker: "^IXIC", available_lag_days: 1}
+    US10Y:     {source: fred, series_id: DGS10, available_lag_days: 2}
