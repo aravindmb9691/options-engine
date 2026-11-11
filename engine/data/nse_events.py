@@ -12,6 +12,7 @@ Use `events_as_of(df, t)` for any feature at time t.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import date, datetime, timedelta
 
@@ -74,7 +75,7 @@ def parse_announcements(items: list[dict[str, object]]) -> pd.DataFrame:
     raw = raw[raw["desc"].fillna("").str.contains(data_cfg()["events"]["announcement_desc_regex"])]
     df = pd.DataFrame(
         {
-            "seq_id": raw["seq_id"].astype(str),
+            "seq_id": _seq_ids(raw),
             "symbol": raw["symbol"].str.strip(),
             "isin": raw.get("sm_isin"),
             "company": raw.get("sm_name"),
@@ -85,6 +86,13 @@ def parse_announcements(items: list[dict[str, object]]) -> pd.DataFrame:
         }
     )
     return df.dropna(subset=["announced_at"]).drop_duplicates("seq_id").reset_index(drop=True)
+
+
+def _seq_ids(raw: pd.DataFrame) -> pd.Series:
+    """NSE's seq_id; a few rows lack it, so fall back to a stable hash of the filing."""
+    key = raw["symbol"].astype(str) + "|" + raw["an_dt"].astype(str) + "|" + raw["desc"].astype(str)
+    synthetic = "h" + key.map(lambda k: hashlib.sha1(k.encode()).hexdigest()[:16])
+    return raw["seq_id"].astype("string").fillna(synthetic).astype(str)
 
 
 def events_as_of(meetings: pd.DataFrame, t: datetime | pd.Timestamp) -> pd.DataFrame:

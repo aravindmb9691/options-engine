@@ -138,3 +138,12 @@ def test_holidays(store: Store, fake_nse: FakeNse) -> None:
     hol = nse_holidays.load(store, 2026, fake_nse.client())
     assert date(2026, 1, 26) in hol
     assert nse_holidays.load(store, 2026) == hol  # served from cache
+
+
+def test_announcement_without_seq_id_gets_stable_id() -> None:
+    items = json.loads(fixture_bytes("announcements_2018-01-12.json"))
+    items[0]["seq_id"] = None
+    a = nse_events.parse_announcements(items)
+    b = nse_events.parse_announcements(items)
+    schemas.ANNOUNCEMENTS.validate(a)
+    assert a["seq_id"].iloc[0].startswith("h") and a["seq_id"].tolist() == b["seq_id"].tolist()
