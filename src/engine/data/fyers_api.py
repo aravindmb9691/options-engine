@@ -2,12 +2,17 @@
 
 FYERS blocks a user for the rest of the day after the per-minute limit is exceeded more than
 3 times, so we (a) pace requests under sliding per-second/minute/day windows set a little below
-the published caps and (b) stop outright after `max_minute_violations` -429 responses.
+the published caps and (b) stop outright after `max_minute_violations` rate-limit responses
+(-429 / -360, config `retry_codes`).
+
+Thread-safe: one FyersApi (one limiter, one violation counter, one "blocked" flag) may be shared
+by worker threads; each thread gets its own SDK client when built with a `model_factory`.
 """
 
 from __future__ import annotations
 
 import os
+import threading
 import time
 from collections import deque
 from collections.abc import Callable
@@ -60,23 +65,26 @@ class RateLimiter:
             (86400.0, per_day, deque()),
         ]
         self.clock, self.sleep = clock, sleep
+        self.lock = threading.Lock()
 
     def acquire(self) -> None:
+        """Block until a request may be sent. Safe to call from several threads."""
         while True:
-            now = self.clock()
-            wait = 0.0
-            for span, cap, q in self.windows:
-                while q and now - q[0] >= span:
-                    q.popleft()
-                if len(q) >= cap:
-                    if span == 86400.0:
-                        raise FyersBlocked(f"daily request budget ({cap}) used up")
-                    wait = max(wait, span - (now - q[0]) + 0.01)
-            if wait <= 0:
-                for _, _, q in self.windows:
-                    q.append(now)
-                return
-            self.sleep(wait)
+            with self.lock:
+                now = self.clock()
+                wait = 0.0
+                for span, cap, q in self.windows:
+                    while q and now - q[0] >= span:
+                        q.popleft()
+                    if len(q) >= cap:
+                        if span == 86400.0:
+                            raise FyersBlocked(f"daily request budget ({cap}) used up")
+                        wait = max(wait, span - (now - q[0]) + 0.01)
+                if wait <= 0:
+                    for _, _, q in self.windows:
+                        q.append(now)
+                    return
+            self.sleep(wait)  # outside the lock so other threads can re-check
 
 
 def make_model(paths: Paths) -> Any:
@@ -101,26 +109,54 @@ class FyersApi:
         limiter: RateLimiter | None = None,
         sleep: Callable[[float], None] = time.sleep,
         cfg: dict[str, Any] | None = None,
+        model_factory: Callable[[], Any] | None = None,
     ) -> None:
         self.cfg = cfg or data_cfg()["fyers"]
         lim = self.cfg["limits"][self.cfg["plan"]]
         self.model = model
+        self.model_factory = model_factory
         self.limiter = limiter or RateLimiter(lim["per_sec"], lim["per_min"], lim["per_day"])
         self.sleep = sleep
         self.minute_violations = 0
         self.calls = 0
+        self.blocked: str | None = None  # set once; every later call fails fast, in every thread
+        self._lock = threading.Lock()
+        self._local = threading.local()
 
     @classmethod
     def from_env(cls, paths: Paths | None = None) -> FyersApi:
-        return cls(make_model(paths or Paths.default()))
+        p = paths or Paths.default()
+        return cls(make_model(p), model_factory=lambda: make_model(p))
+
+    def _model(self) -> Any:
+        """The SDK client for this thread (the SDK's HTTP session is not assumed thread-safe)."""
+        if self.model_factory is None or threading.current_thread() is threading.main_thread():
+            return self.model
+        m = getattr(self._local, "model", None)
+        if m is None:
+            m = self._local.model = self.model_factory()
+        return m
+
+    def _block(self, reason: str) -> FyersBlocked:
+        with self._lock:
+            self.blocked = self.blocked or reason
+        return FyersBlocked(self.blocked)
 
     def call(self, method: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
         if method not in ALLOWED:
             raise PermissionError(f"FYERS method {method!r} is not a read-only data call")
         for attempt in range(self.cfg["max_retries"] + 1):
-            self.limiter.acquire()
-            self.calls += 1
-            fn = getattr(self.model, method)
+            if self.blocked:
+                raise FyersBlocked(self.blocked)
+            try:
+                self.limiter.acquire()
+            except FyersBlocked as e:
+                raise self._block(str(e)) from e
+            if self.blocked:  # another thread tripped while we waited for the limiter
+                raise FyersBlocked(self.blocked)
+            with self._lock:
+                self.calls += 1
+            fn = getattr(self._model(), method)
             resp: dict[str, Any] = fn(data=data) if data is not None else fn()
             if not isinstance(resp, dict):
                 raise FyersError(f"{method}: unexpected response {type(resp).__name__}")
@@ -128,10 +164,12 @@ class FyersApi:
                 return resp
             code = resp.get("code")
             if code in self.cfg["retry_codes"]:
-                self.minute_violations += 1
-                log.warning("fyers_rate_limited", method=method, hits=self.minute_violations)
-                if self.minute_violations >= self.cfg["max_minute_violations"]:
-                    raise FyersBlocked(
+                with self._lock:
+                    self.minute_violations += 1
+                    hits = self.minute_violations
+                log.warning("fyers_rate_limited", method=method, code=code, hits=hits)
+                if hits >= self.cfg["max_minute_violations"]:
+                    raise self._block(
                         "FYERS rate limit hit repeatedly; stopping to avoid a day-long block"
                     )
                 self.sleep(60.0)

@@ -8,6 +8,7 @@ SQLite (not DuckDB) so the snapshot loop and a backfill can run concurrently.
 from __future__ import annotations
 
 import sqlite3
+import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -43,15 +44,25 @@ class Outcome:
 
 
 class Manifest:
+    """Thread-safe: each thread gets its own SQLite connection (WAL allows concurrent use)."""
+
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(path, timeout=30)
-        self.db.execute("PRAGMA journal_mode=WAL")
+        self.path = path
+        self._local = threading.local()
         self.db.execute(
             """CREATE TABLE IF NOT EXISTS fetches (
                 source TEXT, key TEXT, status TEXT, rows INTEGER, url TEXT, sha256 TEXT,
                 detail TEXT, updated_at TEXT, PRIMARY KEY (source, key))"""
         )
+
+    @property
+    def db(self) -> sqlite3.Connection:
+        conn: sqlite3.Connection | None = getattr(self._local, "db", None)
+        if conn is None:
+            conn = self._local.db = sqlite3.connect(self.path, timeout=30)
+            conn.execute("PRAGMA journal_mode=WAL")
+        return conn
 
     def get(self, source: str, key: str) -> Entry | None:
         row = self.db.execute(

@@ -434,3 +434,170 @@ def test_fyers_stream_lookup_stops_when_blocked(
     api = BlockAfter(ok=1)
     syms = streams.FyersStream(store).symbols(api, date(2026, 12, 9))  # type: ignore[arg-type]
     assert syms == ["NSE:AAA-EQ", "NSE:AAAC"] and api.calls == 2  # spot + option of AAA only
+
+
+# --- parallel prefetch ------------------------------------------------------------------------
+class SlowModel(FakeModel):
+    """FakeModel whose expired-F&O calls take a moment and track how many run at once."""
+
+    def __init__(self, delay: float = 0.02) -> None:
+        super().__init__()
+        import threading
+
+        self.delay, self.in_flight, self.max_in_flight = delay, 0, 0
+        self.threads: set[int] = set()
+        self._lk = threading.Lock()
+
+    def fno_historical_data(self, data: dict[str, Any]) -> dict[str, Any]:
+        import threading
+        import time
+
+        with self._lk:
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+            self.threads.add(threading.get_ident())
+        time.sleep(self.delay)
+        with self._lk:
+            self.in_flight -= 1
+        return self._r("fno_historical_data", data)
+
+
+def _epoch_of(iso: str) -> int:
+    d = date.fromisoformat(iso)
+    return epoch(d.year, d.month, d.day)
+
+
+def _sbin_market(m: FakeModel, expiries: list[str]) -> None:
+    m.responses["expiry_dates"] = {"s": "ok", "data": {"expiry_dates": {"options": expiries}}}
+    m.responses["history_underlying_symbols"] = lambda d: {
+        "s": "ok",
+        "data": {
+            "contracts": {
+                "options": [
+                    f"NSE:SBIN{d['expiry_date'][2:4]}"
+                    f"{date.fromisoformat(d['expiry_date']).strftime('%b').upper()}{k}{t}"
+                    for k in range(700, 860, 10)
+                    for t in ("CE", "PE")
+                ]
+            }
+        },
+    }
+    m.responses["history"] = lambda d: {  # one daily close inside whatever range is asked
+        "s": "ok",
+        "candles": [[_epoch_of(d["range_from"]), 760, 762, 758, 761, 1]],
+    }
+    m.responses["fno_historical_data"] = lambda d: {
+        "s": "ok",
+        "candles": [[epoch(2025, 3, 20), 5, 6, 4, 5, 1, 9]],
+    }
+
+
+def test_parallel_prefetch_respects_worker_count_and_shares_one_limiter(
+    store: Store, manifest: Manifest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(fyers_history, "universe_for", lambda *a, **k: ["SBIN"])
+    m = SlowModel()
+    _sbin_market(m, ["2025-03-27"])
+    limiter = RateLimiter(1000, 100000, 1000000)
+    api = FyersApi(m, cfg=CFG, sleep=lambda s: None, limiter=limiter)
+    stats = fyers_history.prefetch(
+        api,
+        store,
+        manifest,
+        date(2025, 3, 1),
+        date(2025, 3, 31),
+        today=date(2026, 11, 9),
+        workers=3,
+    )
+    assert stats["contracts"] == 32 and stats["errors"] == 0
+    assert 1 < m.max_in_flight <= 3  # really parallel, never above the worker count
+    assert len(m.threads) > 1
+    # every request from every worker went through the ONE shared limiter
+    assert len(limiter.windows[2][2]) == api.calls == len(m.calls)
+
+
+def test_parallel_prefetch_stops_all_workers_on_rate_limit(
+    store: Store, manifest: Manifest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(fyers_history, "universe_for", lambda *a, **k: ["SBIN"])
+    m = SlowModel()
+    _sbin_market(m, ["2025-03-27"])
+    m.responses["fno_historical_data"] = {"s": "error", "code": -360, "message": "request limit"}
+    cfg = {**CFG, "retry_codes": [-429, -360]}
+    api = FyersApi(m, cfg=cfg, sleep=lambda s: None)
+    stats = fyers_history.prefetch(
+        api,
+        store,
+        manifest,
+        date(2025, 3, 1),
+        date(2025, 3, 31),
+        today=date(2026, 11, 9),
+        workers=4,
+    )
+    fno = [c for c in m.calls if c[0] == "fno_historical_data"]
+    # max_minute_violations=2 trips the breaker; at most the requests already in flight finish
+    assert len(fno) <= cfg["max_minute_violations"] + 4 - 1
+    assert api.blocked and stats["contracts"] == 0
+    assert manifest.get("fyers_prefetch", "SBIN|2025-03-27") is None  # not marked done
+    with pytest.raises(FyersBlocked):  # the shared flag fails every later call fast
+        api.call("history", {})
+
+
+def test_prefetch_newest_month_first_and_failed_expiry_is_retried(
+    store: Store, manifest: Manifest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from engine.data.manifest import ERROR, OK
+
+    monkeypatch.setattr(fyers_history, "universe_for", lambda *a, **k: ["SBIN"])
+    m = FakeModel()
+    _sbin_market(m, ["2025-02-27", "2025-03-27"])
+    bad = {"NSE:SBIN25FEB760CE"}
+    ok_fno = m.responses["fno_historical_data"]
+    m.responses["fno_historical_data"] = lambda d: (
+        {"s": "error", "code": -50, "message": "boom"} if d["symbol"] in bad else ok_fno(d)
+    )
+    stats = fyers_history.prefetch(
+        api_with(m),
+        store,
+        manifest,
+        date(2025, 2, 1),
+        date(2025, 3, 31),
+        today=date(2026, 11, 9),
+        workers=2,
+    )
+    asked = [d["expiry_date"] for n, d in m.calls if n == "history_underlying_symbols"]
+    assert asked == ["2025-03-27", "2025-02-27"]  # newest first
+    assert stats["errors"] >= 1
+    assert manifest.get("fyers_prefetch", "SBIN|2025-03-27").status == OK  # type: ignore[union-attr]
+    assert manifest.get("fyers_prefetch", "SBIN|2025-02-27").status == ERROR  # type: ignore[union-attr]
+    bad.clear()  # the failing contract recovers; a re-run fetches only what is missing
+    n = len(m.calls)
+    again = fyers_history.prefetch(
+        api_with(m),
+        store,
+        manifest,
+        date(2025, 2, 1),
+        date(2025, 3, 31),
+        today=date(2026, 11, 9),
+        workers=2,
+    )
+    fno_again = [d["symbol"] for name, d in m.calls[n:] if name == "fno_historical_data"]
+    assert again["errors"] == 0 and fno_again == ["NSE:SBIN25FEB760CE"]
+    assert manifest.get("fyers_prefetch", "SBIN|2025-02-27").status == OK  # type: ignore[union-attr]
+
+
+def test_prefetch_progress_logs_rate_and_eta_mid_expiry() -> None:
+    from structlog.testing import capture_logs
+
+    t = [0.0]
+    api = api_with(FakeModel())
+    prog = fyers_history._Progress(api, total=4, every_s=60.0, clock=lambda: t[0])
+    with capture_logs() as logs:
+        api.calls = 30
+        t[0] = 30.0
+        prog.tick({})  # < 60 s: nothing
+        t[0] = 61.0
+        prog.finished(0.0, False, {"fetched": 1})  # 1 of 4 expiries took 61 s
+    (ev,) = (e for e in logs if e["event"] == "prefetch_progress")
+    assert ev["requests_per_min"] == pytest.approx(29.5, abs=0.1)
+    assert ev["expiries_done"] == 1 and ev["eta_hours"] == pytest.approx(3 * 61 / 3600, abs=0.01)

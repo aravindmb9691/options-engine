@@ -14,7 +14,11 @@ Prime plan is active: ATM +/- N strikes per expiry, plus 1-minute candles around
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+import threading
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -180,8 +184,11 @@ def get_candles(
     greeks: bool = False,
     today: date | None = None,
     offline: bool = False,
+    errors: list[str] | None = None,
 ) -> pd.DataFrame:
-    """Cached candles for [start, end]. `api=None` or offline=True -> cache only (no requests)."""
+    """Cached candles for [start, end]. `api=None` or offline=True -> cache only (no requests).
+
+    Failed chunks are recorded in the manifest (retried next run) and appended to `errors`."""
     fy = fyers_symbol(symbol)
     today = today or today_ist()
     end = min(end, today)
@@ -209,6 +216,8 @@ def get_candles(
         except Exception as ex:
             manifest.set(src, key, ERROR, detail=f"{type(ex).__name__}: {ex}")
             log.error("fyers_fetch_error", symbol=fy, chunk=key, error=str(ex))
+            if errors is not None:
+                errors.append(key)
             continue
         if df.empty:
             manifest.set(src, key, MISSING)
@@ -316,6 +325,83 @@ def universe_for(store: Store, month: date, top_n: int, indices: list[str]) -> l
     return list(dict.fromkeys([*indices, *stocks]))
 
 
+@dataclass
+class _Progress:
+    """Logs requests/min, expiries done and an ETA every `every_s` seconds."""
+
+    api: FyersApi
+    total: int
+    every_s: float = 60.0
+    clock: Callable[[], float] = time.monotonic
+    done: int = 0
+    worked: int = 0  # expiries actually fetched (skipped ones finish instantly)
+    t0: float = field(init=False)
+    last_t: float = field(init=False)
+    last_calls: int = field(init=False)
+    work_s: float = 0.0
+
+    def __post_init__(self) -> None:
+        self.t0 = self.last_t = self.clock()
+        self.last_calls = self.api.calls
+        self.lock = threading.Lock()
+
+    def finished(self, started: float, skipped: bool, stats: dict[str, int]) -> None:
+        with self.lock:
+            self.done += 1
+            if not skipped:
+                self.worked += 1
+                self.work_s += self.clock() - started
+        self.tick(stats)
+
+    def tick(self, stats: dict[str, int]) -> None:
+        """Log if `every_s` passed. Called after each contract too (one expiry can take minutes)."""
+        if self.clock() - self.last_t >= self.every_s:
+            self.log("prefetch_progress", stats)
+
+    def log(self, event: str, stats: dict[str, int]) -> None:
+        with self.lock:
+            self._log(event, stats)
+
+    def _log(self, event: str, stats: dict[str, int]) -> None:
+        now = self.clock()
+        span = max(now - self.last_t, 1e-9)
+        per_exp = self.work_s / self.worked if self.worked else None
+        eta = per_exp * (self.total - self.done) if per_exp is not None else None
+        log.info(
+            event,
+            expiries_done=self.done,
+            expiries_total=self.total,
+            requests_per_min=round((self.api.calls - self.last_calls) * 60 / span, 1),
+            requests=self.api.calls,
+            elapsed_min=round((now - self.t0) / 60, 1),
+            eta_hours=round(eta / 3600, 2) if eta is not None else None,
+            **stats,
+        )
+        self.last_t, self.last_calls = now, self.api.calls
+
+
+def _plan(
+    api: FyersApi, store: Store, start: date, end: date, c: dict[str, Any]
+) -> list[tuple[date, str, list[date]]]:
+    """(month, underlying, expiries in that month), NEWEST month first."""
+    months: list[date] = []
+    m = start.replace(day=1)
+    while m <= end:
+        months.append(m)
+        m = next_month(m)
+    exp_cache: dict[str, list[date]] = {}
+    plan = []
+    for m in reversed(months):
+        for und in universe_for(store, m, c["top_n_stocks"], c["indices"]):
+            if und not in exp_cache:
+                exp_cache[und] = expiries(api, und, start, end)
+            month_exp = [d for d in exp_cache[und] if (d.year, d.month) == (m.year, m.month)]
+            if und in c["indices"] and c["monthly_only_for_indices"] and month_exp:
+                month_exp = [max(month_exp)]
+            plan.append((m, und, sorted(month_exp, reverse=True)))
+    return plan
+
+
 def prefetch(
     api: FyersApi,
     store: Store,
@@ -324,41 +410,61 @@ def prefetch(
     end: date,
     *,
     today: date | None = None,
+    workers: int | None = None,
 ) -> dict[str, int]:
-    """Bulk-cache expired option candles for the universe. Resumable; stops cleanly on limits."""
+    """Bulk-cache expired option candles for the universe, newest month first.
+
+    Contracts of one expiry download in parallel (`fyers.prefetch.workers`), sharing the one
+    rate limiter and stop-before-day-block state in `api`. Resumable via the manifest; an expiry
+    is marked done only when none of its chunks failed. Stops cleanly on FyersBlocked."""
     c = data_cfg()["fyers"]["prefetch"]
     today = today or today_ist()
     end = min(end, today - timedelta(days=1))
-    stats = {"contracts": 0, "fetched": 0, "skipped": 0, "event_chunks": 0, "underlying_months": 0}
-    exp_cache: dict[str, list[date]] = {}
+    workers = workers or int(c.get("workers", 4))
+    stats = {
+        "contracts": 0,
+        "fetched": 0,
+        "skipped": 0,
+        "event_chunks": 0,
+        "underlying_months": 0,
+        "errors": 0,
+    }
+    progress: _Progress | None = None
     try:
-        m = start.replace(day=1)
-        while m <= end:
-            for und in universe_for(store, m, c["top_n_stocks"], c["indices"]):
-                if und not in exp_cache:
-                    exp_cache[und] = expiries(api, und, start, end)
-                month_exp = [d for d in exp_cache[und] if (d.year, d.month) == (m.year, m.month)]
-                if und in c["indices"] and c["monthly_only_for_indices"] and month_exp:
-                    month_exp = [max(month_exp)]
-                for exp in month_exp:
-                    _prefetch_expiry(api, store, manifest, und, exp, c, stats, today)
-                if c.get("underlying_resolution"):
-                    lo_m, hi_m = max(m, start), min(month_end(m), end)
-                    get_candles(
-                        api,
-                        store,
-                        manifest,
-                        und,
-                        c["underlying_resolution"],
-                        lo_m,
-                        hi_m,
-                        today=today,
-                    )
-                    stats["underlying_months"] += 1
-            m = next_month(m)
+        plan = _plan(api, store, start, end, c)
+        progress = _Progress(api, total=sum(len(e) for _, _, e in plan))
+        log.info(
+            "prefetch_plan",
+            months=len({m for m, _, _ in plan}),
+            expiries=progress.total,
+            workers=workers,
+        )
+        for m, und, month_exp in plan:
+            for exp in month_exp:
+                t = progress.clock()
+                skipped = _prefetch_expiry(api, store, manifest, und, exp, c, stats, today, workers)
+                progress.finished(t, skipped, stats)
+            if c.get("underlying_resolution"):
+                errs: list[str] = []
+                get_candles(
+                    api,
+                    store,
+                    manifest,
+                    und,
+                    c["underlying_resolution"],
+                    max(m, start),
+                    min(month_end(m), end),
+                    today=today,
+                    errors=errs,
+                )
+                stats["errors"] += len(errs)
+                stats["underlying_months"] += 1
     except FyersBlocked as e:
         log.warning("prefetch_paused", reason=str(e), **stats)
-    log.info("prefetch_done", **stats)
+    if progress is not None:
+        progress.log("prefetch_done", stats)
+    else:
+        log.info("prefetch_done", **stats)
     return stats
 
 
@@ -371,13 +477,17 @@ def _prefetch_expiry(
     c: dict[str, Any],
     stats: dict[str, int],
     today: date,
-) -> None:
+    workers: int = 1,
+    progress: _Progress | None = None,
+) -> bool:
+    """Fetch one expiry's contracts (in parallel). Returns True if it was already done."""
     key = f"{und}|{exp.isoformat()}"
     if (e := manifest.get("fyers_prefetch", key)) is not None and e.status == OK:
         stats["skipped"] += 1
-        return
+        return True
     lo = exp - timedelta(days=c["window_days"])
-    closes = get_candles(api, store, manifest, und, "D", lo, exp, today=today)
+    errors: list[str] = []
+    closes = get_candles(api, store, manifest, und, "D", lo, exp, today=today, errors=errors)
     closes = (
         closes.set_index(closes["ts"].dt.date)["close"] if len(closes) else pd.Series(dtype=float)
     )
@@ -397,7 +507,9 @@ def _prefetch_expiry(
     chosen = select_strikes(contracts, _name(fyers_symbol(und)), exp, closes, n)
     if res == c["event_resolution"]:  # already 1-minute for the whole window: no event extras
         ev = []
-    for sym in chosen:
+    lock = threading.Lock()
+
+    def one(sym: str) -> None:
         get_candles(
             api,
             store,
@@ -410,8 +522,10 @@ def _prefetch_expiry(
             oi=c["include_oi"],
             greeks=c["include_greeks"],
             today=today,
+            errors=errors,
         )
-        stats["fetched"] += 1
+        with lock:
+            stats["fetched"] += 1
         for d in ev:
             get_candles(
                 api,
@@ -425,15 +539,39 @@ def _prefetch_expiry(
                 oi=c["include_oi"],
                 greeks=c["include_greeks"],
                 today=today,
+                errors=errors,
             )
-            stats["event_chunks"] += 1
+            with lock:
+                stats["event_chunks"] += 1
+        if progress is not None:
+            progress.tick(stats)
+
+    if workers <= 1:
+        for sym in chosen:
+            one(sym)
+    else:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="prefetch") as ex:
+            futures = [ex.submit(one, sym) for sym in chosen]
+            try:
+                for f in as_completed(futures):
+                    f.result()  # re-raises FyersBlocked from any worker
+            except BaseException:
+                for f in futures:
+                    f.cancel()  # queued contracts never start; running ones fail fast
+                raise
     stats["contracts"] += len(chosen)
-    manifest.set("fyers_prefetch", key, OK, rows=len(chosen))
+    stats["errors"] += len(errors)
+    if errors:  # retry next run (completed chunks are skipped via the manifest)
+        manifest.set("fyers_prefetch", key, ERROR, rows=len(chosen), detail=f"{errors[:3]}")
+    else:
+        manifest.set("fyers_prefetch", key, OK, rows=len(chosen))
     log.info(
         "prefetch_expiry",
         underlying=und,
         expiry=exp.isoformat(),
         contracts=len(chosen),
         events=len(ev),
+        errors=len(errors),
         calls=api.calls,
     )
+    return False

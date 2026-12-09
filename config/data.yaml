@@ -140,6 +140,7 @@ fyers:
     MIDCPNIFTY: NSE:MIDCPNIFTY-INDEX
     INDIAVIX: NSE:INDIAVIX-INDEX
   prefetch:                      # bulk download of EXPIRED option candles while Prime is active
+    workers: 4                   # contracts of one expiry fetched in parallel (one shared limiter)
     top_n_stocks: 300            # option A: every F&O stock in the point-in-time universe
     indices: [NIFTY, BANKNIFTY]
     strikes_each_side: 10        # around ATM on any day of the last `window_days` before expiry
