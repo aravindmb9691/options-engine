@@ -31,3 +31,7 @@ mlruns/
 mlruns.db
 mlflow.db
 mlartifacts/
+
+# FYERS SDK writes these into the working directory
+fyers*.log
+*.log

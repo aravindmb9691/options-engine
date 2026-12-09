@@ -377,3 +377,60 @@ def test_live_underlyings_capped_at_top_50(store: Store) -> None:
     store.write("universe", u, part="ym", value="2026-11", schema=schemas.UNIVERSE)
     names = kite_chain.underlyings(store, date(2026, 11, 9))
     assert len([n for n in names if n.startswith("S")]) == 50 and "NIFTY" in names
+
+
+# --- rate-limit handling at the call sites (seen live 2026-12-09: code -360) ---------------------
+def test_minus_360_counts_as_rate_limit() -> None:
+    m = FakeModel()
+    m.responses["history"] = {"s": "error", "code": -360, "message": "request limit"}
+    cfg = {**CFG, "retry_codes": [-429, -360]}
+    with pytest.raises(FyersBlocked):
+        FyersApi(m, cfg=cfg, sleep=lambda s: None).call("history", {})
+    assert len(m.calls) == 2  # stopped at max_minute_violations, not after max_retries
+
+
+def _chain_resp(sym: str) -> dict[str, Any]:
+    return {
+        "s": "ok",
+        "data": {
+            "optionsChain": [
+                {"strike_price": -1, "ltp": 100.0, "symbol": f"NSE:{sym}-EQ"},
+                {"strike_price": 100, "option_type": "CE", "ltp": 1.0, "symbol": f"NSE:{sym}C"},
+            ]
+        },
+    }
+
+
+class BlockAfter:
+    """Fake FyersApi: answers `ok` calls, then raises FyersBlocked; counts calls."""
+
+    def __init__(self, ok: int) -> None:
+        self.ok, self.calls = ok, 0
+
+    def call(self, method: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
+        self.calls += 1
+        if self.calls > self.ok:
+            raise FyersBlocked("limit")
+        return _chain_resp((data or {})["symbol"].split(":")[1].split("-")[0])
+
+
+def test_chain_snapshot_stops_calling_and_keeps_rows_when_blocked(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(fyers_chain, "underlyings", lambda s, d: ["AAA", "BBB", "CCC", "DDD"])
+    monkeypatch.setattr(fyers_chain, "market_open", lambda now, hol: True)
+    api = BlockAfter(ok=2)
+    n = fyers_chain.snapshot_once(api, store, now=datetime(2026, 12, 9, 10, 0, tzinfo=IST))  # type: ignore[arg-type]
+    assert n == 2  # rows from the two successful underlyings were saved
+    assert api.calls == 3  # no calls after the block
+
+
+def test_fyers_stream_lookup_stops_when_blocked(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from engine.data import kite_chain, streams
+
+    monkeypatch.setattr(kite_chain, "underlyings", lambda s, d: ["AAA", "BBB", "CCC"])
+    api = BlockAfter(ok=1)
+    syms = streams.FyersStream(store).symbols(api, date(2026, 12, 9))  # type: ignore[arg-type]
+    assert syms == ["NSE:AAA-EQ", "NSE:AAAC"] and api.calls == 2  # spot + option of AAA only

@@ -7,9 +7,18 @@ from engine.strategies.long_strangle import LongStrangle
 
 def ctx(**kw) -> MarketContext:
     chain = [ChainRow(k, t, 3.0) for k in range(270, 345, 10) for t in OptionType]
-    base = dict(asof=date(2026, 10, 30), underlying="NATIONALUM", spot=303.0,
-                expiry=date(2026, 11, 24), lot_size=3750, chain=chain, iv_percentile=30,
-                implied_move_pct=6.0, hist_event_move_pct=8.0, next_event=date(2026, 11, 2))
+    base = dict(
+        asof=date(2026, 10, 30),
+        underlying="NATIONALUM",
+        spot=303.0,
+        expiry=date(2026, 11, 24),
+        lot_size=3750,
+        chain=chain,
+        iv_percentile=30,
+        implied_move_pct=6.0,
+        hist_event_move_pct=8.0,
+        next_event=date(2026, 11, 2),
+    )
     base.update(kw)
     return MarketContext(**base)
 

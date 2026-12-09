@@ -31,6 +31,25 @@ from engine.data.manifest import Manifest, Outcome, RunStats, run_keys
 from engine.data.store import Store
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
+
+
+@app.callback()
+def _main() -> None:
+    """Load .env for every command (Docker passes env_file; on the Mac this reads ./.env)."""
+    import signal
+
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    # `docker compose stop/restart` sends SIGTERM; turn it into SystemExit so `finally:` blocks
+    # run (tick recorders flush their buffer and close the websocket instead of dropping it).
+    signal.signal(signal.SIGTERM, _exit_on_sigterm)
+
+
+def _exit_on_sigterm(signum: int, _frame: object) -> None:
+    raise SystemExit(128 + signum)
+
+
 snapshot_app = typer.Typer(no_args_is_help=True)
 app.add_typer(snapshot_app, name="snapshot", help="Kite option-chain snapshots (15-min).")
 
@@ -232,18 +251,11 @@ app.add_typer(
 app.add_typer(ticks_app, name="ticks", help="Live tick recorders (Kite, FYERS) and 1-minute bars.")
 
 
-def _load_env() -> None:
-    from dotenv import load_dotenv
-
-    load_dotenv()
-
-
 @login_app.command("kite")
 def login_kite() -> None:
     """Print the Kite login URL, then paste the redirect URL (or request_token)."""
     from engine.data import login
 
-    _load_env()
     typer.echo(f"Open and log in:\n{login.kite_login_url()}\n")
     pasted = typer.prompt("Paste the full redirect URL (or request_token)")
     who = login.kite_exchange(pasted, Paths.default())
@@ -255,7 +267,6 @@ def login_fyers() -> None:
     """Print the FYERS login URL, then paste the redirect URL (or auth_code)."""
     from engine.data import login
 
-    _load_env()
     typer.echo(f"Open and log in:\n{login.fyers_login_url()}\n")
     pasted = typer.prompt("Paste the full redirect URL (or auth_code)")
     login.fyers_exchange(pasted, Paths.default())
@@ -274,7 +285,6 @@ def login_status() -> None:
 def _fyers() -> tuple[Store, Manifest, object]:
     from engine.data.fyers_api import FyersApi
 
-    _load_env()
     store, manifest = _ctx()
     return store, manifest, FyersApi.from_env(store.paths)
 
@@ -359,7 +369,6 @@ def fyers_chain_cmd(
     """FYERS option-chain snapshot(s) with IV + greeks -> chain_snapshots_fyers."""
     from engine.data import fyers_chain
 
-    _load_env()
     store, _ = _ctx()
     with NseClient() as client:
         hol = nse_holidays.load(store, today_ist().year, client)
@@ -394,7 +403,6 @@ def ticks_record(
     """Record live ticks every trading day (runs forever unless --once)."""
     from engine.data import streams
 
-    _load_env()
     store, _ = _ctx()
     stream = streams.KiteStream(store) if source == "kite" else streams.FyersStream(store)
     if once:

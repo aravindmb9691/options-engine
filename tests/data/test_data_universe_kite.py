@@ -148,3 +148,29 @@ def test_snapshot_with_fake_kite(store: Store, monkeypatch: pytest.MonkeyPatch) 
     assert nifty["strike"].min() == 23300 and nifty["strike"].max() == 25300  # ATM 24300 +/- 10
     assert (df["bid"] < df["ask"]).all()
     assert store.partition_path("chain_snapshots", "day", "2026-11-03", "1000").exists()
+
+
+def test_quote_batches_split_by_count_and_url_length() -> None:
+    from urllib.parse import quote_plus
+
+    from engine.data.kite_chain import _batched_quotes, quote_batches
+
+    keys = [f"NFO:M&M26DEC{3000 + i}CE" for i in range(1200)]
+    batches = quote_batches(keys, batch=500, max_url_chars=8000)
+    assert [k for b in batches for k in b] == keys  # nothing lost or reordered
+    assert all(len(b) <= 500 for b in batches)
+    assert all(sum(len(quote_plus(k)) + 3 for k in b) <= 8000 for b in batches)
+    assert len(quote_batches(keys, batch=100, max_url_chars=10**9)) == 12  # count cap alone
+
+    class FakeKite:
+        def __init__(self) -> None:
+            self.calls: list[int] = []
+
+        def quote(self, b: list[str]) -> dict[str, dict[str, int]]:
+            self.calls.append(len(b))
+            return {k: {"last_price": 1} for k in b}
+
+    fk, slept = FakeKite(), []
+    q = _batched_quotes(fk, keys, 500, 1.0, slept.append, 8000)
+    assert len(q) == 1200 and sum(fk.calls) == 1200
+    assert len(slept) == len(fk.calls) - 1

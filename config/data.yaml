@@ -88,7 +88,8 @@ snapshot:
   every_minutes: 15
   expiries: 2                    # nearest N expiries per underlying
   strikes_each_side: 10          # ATM +/- N strikes
-  quote_batch: 500               # TODO(verify) Kite quote cap per call
+  quote_batch: 500               # Kite quote cap per call (documented max 500)
+  quote_max_url_chars: 8000      # GET URL budget; 13.8k chars got HTTP 400, 12k passed (2026-12-09)
   quote_min_interval_s: 1.0      # TODO(verify) Kite quote rate limit
   extra_underlyings: []          # e.g. [BANKNIFTY]
   fallback_symbols: [RELIANCE, HDFCBANK, ICICIBANK, INFY, TCS, SBIN]   # used until a universe exists
@@ -124,7 +125,7 @@ fyers:
     prime:    {per_sec: 8, per_min: 400, per_day: 400000}
     standard: {per_sec: 4, per_min: 40, per_day: 4500, expired_intraday_per_day: 10}
   max_minute_violations: 2       # FYERS blocks the user for the day after 3 -> we stop at 2
-  retry_codes: [-429]
+  retry_codes: [-429, -360]       # -360 = "You've reached your API request limit" (seen 2026-12-09)
   max_retries: 4
   backoff_base_s: 5.0
   chunk_days_intraday: 100       # docs: <=100 days per request for 1..240-minute candles

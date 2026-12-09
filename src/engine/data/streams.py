@@ -18,7 +18,7 @@ from typing import Any, Protocol
 
 from engine.data import kite_chain, ticks, tokens
 from engine.data.common import IST, data_cfg
-from engine.data.fyers_api import FyersApi
+from engine.data.fyers_api import FyersApi, FyersBlocked
 from engine.data.fyers_history import fyers_symbol
 from engine.data.store import Store
 from engine.log import get_logger
@@ -50,6 +50,7 @@ class KiteStream:
     def __init__(self, store: Store) -> None:
         self.store = store
         self.kws: Any = None
+        self.stopping = False
 
     def instruments(self, kite: Any, today: date) -> dict[int, str]:
         c = data_cfg()["ticks"]["kite"]
@@ -98,17 +99,27 @@ class KiteStream:
             ws.set_mode(getattr(ws, f"MODE_{mode.upper()}"), token_ids)
             log.info("kite_ws_subscribed", instruments=len(token_ids), mode=mode)
 
+        def on_close(ws: Any, code: Any, reason: Any) -> None:
+            if self.stopping:  # we asked for it; Kite often skips the close handshake (1006)
+                log.info("kite_ws_closed_on_stop", code=code)
+            else:
+                log.warning("kite_ws_closed", code=code, reason=reason)
+
+        def on_error(ws: Any, code: Any, reason: Any) -> None:
+            if self.stopping:
+                log.info("kite_ws_error_on_stop", code=code)
+            else:
+                log.error("kite_ws_error", code=code, reason=reason)
+
         kws.on_ticks, kws.on_connect = on_ticks, on_connect
-        kws.on_close = lambda ws, code, reason: log.warning(
-            "kite_ws_closed", code=code, reason=reason
-        )
-        kws.on_error = lambda ws, code, reason: log.error("kite_ws_error", code=code, reason=reason)
+        kws.on_close, kws.on_error = on_close, on_error
         kws.on_reconnect = lambda ws, n: log.warning("kite_ws_reconnecting", attempt=n)
         kws.connect(threaded=True)
         self.kws = kws
         return len(token_ids)
 
     def stop(self) -> None:
+        self.stopping = True
         if self.kws is not None:
             self.kws.close()
             self.kws = None
@@ -138,6 +149,9 @@ class FyersStream:
                         "timestamp": "",
                     },
                 )
+            except FyersBlocked as e:  # stop calling FYERS; subscribe what we already found
+                log.error("fyers_lookup_rate_limited_stop", underlying=und, error=str(e))
+                break
             except Exception as e:
                 log.warning("fyers_chain_lookup_failed", underlying=und, error=str(e))
                 continue

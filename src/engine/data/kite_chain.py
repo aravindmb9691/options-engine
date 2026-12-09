@@ -18,6 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any
+from urllib.parse import quote_plus
 
 import pandas as pd
 
@@ -121,14 +122,37 @@ def select_contracts(
     return pd.concat(out, ignore_index=True) if out else opt.iloc[0:0]
 
 
+def quote_batches(keys: list[str], batch: int, max_url_chars: int) -> list[list[str]]:
+    """Split keys by count AND URL length: kite.quote is a GET with one `i=` per key, and Kite
+    rejects long URLs (HTTP 400) before the 500-instrument cap (~13.8k chars failed, Dec 2026)."""
+    out: list[list[str]] = []
+    cur: list[str] = []
+    size = 0
+    for k in keys:
+        n = len(quote_plus(k)) + 3  # "&i=" + encoded key
+        if cur and (len(cur) >= batch or size + n > max_url_chars):
+            out.append(cur)
+            cur, size = [], 0
+        cur.append(k)
+        size += n
+    if cur:
+        out.append(cur)
+    return out
+
+
 def _batched_quotes(
-    kite: Any, keys: list[str], batch: int, min_interval: float, sleep: Callable[[float], None]
+    kite: Any,
+    keys: list[str],
+    batch: int,
+    min_interval: float,
+    sleep: Callable[[float], None],
+    max_url_chars: int = 8000,
 ) -> dict[str, Any]:
     quotes: dict[str, Any] = {}
-    for i in range(0, len(keys), batch):
+    for i, b in enumerate(quote_batches(keys, batch, max_url_chars)):
         if i:
             sleep(min_interval)
-        quotes.update(kite.quote(keys[i : i + batch]))
+        quotes.update(kite.quote(b))
     return quotes
 
 
@@ -213,7 +237,14 @@ def snapshot_once(
             c["strikes_each_side"],
         )
         keys = [f"NFO:{t}" for t in contracts["tradingsymbol"]]
-        quotes = _batched_quotes(kite, keys, c["quote_batch"], c["quote_min_interval_s"], sleep)
+        quotes = _batched_quotes(
+            kite,
+            keys,
+            c["quote_batch"],
+            c["quote_min_interval_s"],
+            sleep,
+            c.get("quote_max_url_chars", 8000),
+        )
     except Exception as e:
         if type(e).__name__ in KITE_DATA_REFUSED:
             return _skip(f"{NOT_AVAILABLE} (personal plan or expired token): {type(e).__name__}")

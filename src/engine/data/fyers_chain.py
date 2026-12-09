@@ -15,7 +15,7 @@ import pandas as pd
 
 from engine.data import schemas
 from engine.data.common import IST, data_cfg
-from engine.data.fyers_api import FyersApi, FyersUnavailable
+from engine.data.fyers_api import FyersApi, FyersBlocked, FyersUnavailable
 from engine.data.fyers_history import fyers_symbol
 from engine.data.kite_chain import market_open, slot, underlyings
 from engine.data.store import Store
@@ -90,6 +90,9 @@ def snapshot_once(
             )
         except FyersUnavailable:
             raise
+        except FyersBlocked as e:  # stop calling FYERS this slot; keep what we already have
+            log.error("fyers_chain_rate_limited_stop", underlying=und, error=str(e))
+            break
         except Exception as e:  # one bad symbol must not lose the slot
             log.warning("fyers_chain_symbol_failed", underlying=und, error=str(e))
             continue
