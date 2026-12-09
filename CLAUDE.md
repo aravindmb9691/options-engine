@@ -71,6 +71,13 @@ data/journal/  my historical P&L exports (gitignored if they contain account dat
 - `uv run python -m engine.backtest.run --strategy long_strangle --config config/strategies.yaml`
 - `uv run streamlit run app/Home.py`
 
+### Broker data (read-only; see docs/DATA.md, infra/SERVER.md)
+- `uv run python -m engine.data login kite|fyers|status` (daily, after the morning token reset)
+- `uv run python -m engine.data fyers candles --symbol SBIN --res 15 --from 2025-11-01` (on-demand, cached)
+- `uv run python -m engine.data fyers prefetch --from 2018-10-01` (expired options while on Prime)
+- `uv run python -m engine.data ticks record kite|fyers` (server, via docker compose)
+- FYERS is used for DATA ONLY: `engine/data/fyers_api.py` whitelists read-only methods.
+
 ## Working style for Claude
 - Use plan mode for anything touching >2 files; propose the plan before editing.
 - One milestone per branch (`m1-data`, `m2-backtest`, …); small commits; open a PR per milestone.
