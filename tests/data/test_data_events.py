@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 
 from engine.data import nse_banlist, nse_events, nse_holidays, schemas
-from engine.data.common import IST
+from engine.data.common import IST, month_end, today_ist
 from engine.data.manifest import Entry, Manifest, run_keys
 from engine.data.store import Store
 from tests.data.conftest import FakeNse, fixture_bytes
@@ -96,9 +96,11 @@ def test_meetings_stale_until_month_is_well_past() -> None:
 def test_meetings_refetched_by_run_keys_when_stale(
     fake_nse: FakeNse, store: Store, manifest: Manifest
 ) -> None:
-    fake_nse.route("to_date=31-10-2026", (200, b"[]"))
+    # Use the real current month: a hard-coded month stops being "current" (and stale) over time.
+    current = today_ist().replace(day=1)
+    fake_nse.route(f"to_date={month_end(current):%d-%m-%Y}", (200, b"[]"))
     client = fake_nse.client()
-    months = [date(2026, 10, 1)]
+    months = [current]
     fetch = lambda m: nse_events.ingest_meetings_month(m, client, store)  # noqa: E731
     run_keys("bm", months, fetch, manifest, stale=nse_events.meetings_stale)
     s = run_keys("bm", months, fetch, manifest, stale=nse_events.meetings_stale)
