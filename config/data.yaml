@@ -79,11 +79,12 @@ events:
   announcement_desc_regex: "(?i)(?:financial result|outcome of board meeting|integrated filing)"
 
 universe:
-  top_n: 50
+  top_n: 300                     # rank ALL F&O stocks point-in-time (option A history scope)
   always_include: [NIFTY]
   index_symbols: [NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, NIFTYNXT50, NIFTYIT, NIFTYMID50, NIFTYINFRA, NIFTYPSE, NIFTYCPSE, FTSE100]
 
 snapshot:
+  top_n: 50                      # live snapshots/ticks use only the top 50 of the universe
   every_minutes: 15
   expiries: 2                    # nearest N expiries per underlying
   strikes_each_side: 10          # ATM +/- N strikes
@@ -109,3 +110,68 @@ macro:
     COPPER:    {source: yfinance, ticker: "HG=F", available_lag_days: 1}    # COMEX, USD/lb
     NASDAQ:    {source: yfinance, ticker: "^IXIC", available_lag_days: 1}
     US10Y:     {source: fred, series_id: DGS10, available_lag_days: 2}
+
+# ---------------------------------------------------------------------------------------------
+# Broker data (read-only). Tokens live in data/state/tokens/<broker>.json (chmod 600), written
+# by `python -m engine.data login kite|fyers`; they expire every morning.
+tokens:
+  kite_reset: "06:00"            # IST; a token issued before this time today is stale
+  fyers_reset: "06:30"
+
+fyers:
+  plan: prime                    # prime | standard -> picks the limit block below
+  limits:                        # sliding windows; we stay a little under the published caps
+    prime:    {per_sec: 8, per_min: 400, per_day: 400000}
+    standard: {per_sec: 4, per_min: 40, per_day: 4500, expired_intraday_per_day: 10}
+  max_minute_violations: 2       # FYERS blocks the user for the day after 3 -> we stop at 2
+  retry_codes: [-429]
+  max_retries: 4
+  backoff_base_s: 5.0
+  chunk_days_intraday: 100       # docs: <=100 days per request for 1..240-minute candles
+  chunk_days_daily: 366
+  refresh_recent_days: 2         # chunks ending this close to today are re-fetched (still filling)
+  # Our symbol -> FYERS underlying symbol. Stocks default to NSE:<SYM>-EQ.
+  # TODO(verify) symbols containing '&' or '-' (e.g. M&M, BAJAJ-AUTO) against the FYERS symbol master.
+  underlying_map:
+    NIFTY: NSE:NIFTY50-INDEX
+    BANKNIFTY: NSE:NIFTYBANK-INDEX
+    FINNIFTY: NSE:FINNIFTY-INDEX
+    MIDCPNIFTY: NSE:MIDCPNIFTY-INDEX
+    INDIAVIX: NSE:INDIAVIX-INDEX
+  prefetch:                      # bulk download of EXPIRED option candles while Prime is active
+    top_n_stocks: 300            # option A: every F&O stock in the point-in-time universe
+    indices: [NIFTY, BANKNIFTY]
+    strikes_each_side: 10        # around ATM on any day of the last `window_days` before expiry
+    window_days: 35
+    resolution: "5"              # stock options: 5-minute for the whole window
+    index_resolution: "1"        # NIFTY/BANKNIFTY options: 1-minute
+    index_strikes_each_side: 20
+    underlying_resolution: "1"   # underlying stock/index candles for each month in range
+    include_oi: true
+    include_greeks: true
+    event_resolution: "1"        # extra 1-minute candles around results dates
+    event_days_before: 5
+    event_days_after: 2
+    monthly_only_for_indices: false  # option A: include weekly NIFTY/BANKNIFTY expiries
+  chain:                         # option-chain snapshots with greeks (FYERS computes IV/greeks)
+    every_minutes: 15
+    strikecount: 10
+    extra_underlyings: [BANKNIFTY]
+
+ticks:
+  flush_seconds: 60              # buffer -> Parquet every N seconds (crash loses < 1 flush)
+  stale_alert_seconds: 120       # no ticks this long during market hours -> warning
+  session_start: "09:00"         # connect/subscribe from (pre-open) ...
+  session_end: "15:35"           # ... until
+  raw_retention_days: 90         # `ticks prune` deletes older raw tick partitions; bars are kept
+  kite:
+    mode: full                   # ltp | quote | full (full adds OI + 5-level depth)
+    expiries: 1                  # nearest N expiries
+    strikes_each_side: 10
+    max_instruments: 3000        # per connection
+    extra_underlyings: [BANKNIFTY]
+  fyers:
+    expiries: 1
+    strikes_each_side: 10
+    max_symbols: 4500            # Prime allows 5000; Standard 100 (set plan: standard)
+    extra_underlyings: [BANKNIFTY]

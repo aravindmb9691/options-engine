@@ -5,7 +5,7 @@ ATM +/- K strikes, for the point-in-time universe + NIFTY. Read-only: quote/ltp/
 only, never orders.
 
 Until the Kite Connect plan and a daily access token exist this is a clean no-op (exit 0,
-one clear log line): missing kiteconnect, missing KITE_API_KEY / KITE_ACCESS_TOKEN, market
+one clear log line): missing kiteconnect, missing KITE_API_KEY / today's token (login kite), market
 closed, or Kite refusing market data (PermissionException / TokenException). The token is
 never logged.
 """
@@ -50,10 +50,13 @@ def make_kite() -> Any:
         from kiteconnect import KiteConnect
     except ImportError as e:
         raise KiteUnavailable("kiteconnect not installed (uv sync --extra broker)") from e
-    key, token = os.environ.get("KITE_API_KEY"), os.environ.get("KITE_ACCESS_TOKEN")
+    from engine.data import tokens
+    from engine.data.common import Paths
+
+    key, token = os.environ.get("KITE_API_KEY"), tokens.load(Paths.default(), "kite")
     if not key or not token:
         raise KiteUnavailable(
-            "KITE_API_KEY / KITE_ACCESS_TOKEN not set (Connect plan + daily login)"
+            "KITE_API_KEY or today's Kite token missing (run: python -m engine.data login kite)"
         )
     kite = KiteConnect(api_key=key)
     kite.set_access_token(token)
@@ -74,9 +77,15 @@ def slot(now: datetime, every_minutes: int) -> datetime:
     return d - timedelta(minutes=d.minute % every_minutes)
 
 
-def underlyings(store: Store, today: date) -> list[str]:
+def underlyings(store: Store, today: date, top_n: int | None = None) -> list[str]:
+    """Live-data underlyings: top `snapshot.top_n` (default 50) of the universe + always_include.
+    The universe itself may rank many more names (for history); live feeds stay capped."""
     c = data_cfg()
+    n = top_n if top_n is not None else c["snapshot"].get("top_n", 50)
     u = universe_mod.latest(store, today)
+    if len(u):
+        u = u.sort_values(["instrument", "rank"])
+        u = u[(u["instrument"] == "IDX") | (u["rank"] <= n)]
     names = list(u["symbol"]) if len(u) else list(c["snapshot"]["fallback_symbols"])
     if not len(u):
         log.warning("snapshot_no_universe", using=names)

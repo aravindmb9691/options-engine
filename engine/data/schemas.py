@@ -245,3 +245,95 @@ JOURNAL_TRADES = pa.DataFrameSchema(
     strict=True,
     coerce=True,
 )
+
+CANDLES = pa.DataFrameSchema(
+    {
+        "ts": Column(IST_TS),
+        "symbol": Column(str),  # FYERS symbol, e.g. NSE:SBIN-EQ, NSE:SBIN25MAR320PE
+        "resolution": Column(str),
+        "open": _price(nullable=True),
+        "high": _price(nullable=True),
+        "low": _price(nullable=True),
+        "close": _price(),
+        "volume": Column(float, _nonneg, nullable=True),
+        "oi": Column(float, _nonneg, nullable=True),
+        "iv": Column(float, nullable=True),
+        "delta": Column(float, nullable=True),
+        "gamma": Column(float, nullable=True),
+        "theta": Column(float, nullable=True),
+        "vega": Column(float, nullable=True),
+    },
+    checks=[Check(_high_ge_low, error="high < low")],
+    unique=["ts", "symbol"],
+    strict=True,
+    coerce=True,
+)
+
+CHAIN_SNAPSHOTS_FYERS = pa.DataFrameSchema(
+    {
+        "ts": Column(IST_TS),
+        "underlying": Column(str),
+        "fy_symbol": Column(str),
+        "strike": Column(float, _pos),
+        "option_type": Column(str, Check.isin(["CE", "PE"])),
+        "ltp": _price(nullable=True),
+        "bid": _price(nullable=True),
+        "ask": _price(nullable=True),
+        "volume": Column(float, _nonneg, nullable=True),
+        "oi": Column(float, _nonneg, nullable=True),
+        "oi_change": Column(float, nullable=True),
+        "iv": Column(float, nullable=True),
+        "delta": Column(float, nullable=True),
+        "gamma": Column(float, nullable=True),
+        "theta": Column(float, nullable=True),
+        "vega": Column(float, nullable=True),
+        "underlying_ltp": Column(float, nullable=True),
+        "india_vix": Column(float, nullable=True),
+    },
+    unique=["ts", "fy_symbol"],
+    strict=True,
+    coerce=True,
+)
+
+TICKS = pa.DataFrameSchema(
+    {
+        "recv_ts": Column(IST_TS),  # when we received it
+        "exch_ts": Column(IST_TS, nullable=True),  # exchange timestamp if provided
+        "source": Column(str, Check.isin(["kite", "fyers"])),
+        "instrument": Column(str),  # kite: NFO:<tradingsymbol> / NSE:<sym>; fyers: NSE:...
+        "ltp": _price(nullable=True),
+        "last_qty": Column(float, nullable=True),
+        "volume": Column(float, _nonneg, nullable=True),  # cumulative day volume
+        "oi": Column(float, _nonneg, nullable=True),
+        "bid": _price(nullable=True),
+        "ask": _price(nullable=True),
+        "bid_qty": Column(float, nullable=True),
+        "ask_qty": Column(float, nullable=True),
+        "tot_buy_qty": Column(float, nullable=True),
+        "tot_sell_qty": Column(float, nullable=True),
+        "depth": Column(str, nullable=True),  # JSON of 5-level depth (kite full mode)
+    },
+    strict=True,
+    coerce=True,
+)
+
+BARS_1M = pa.DataFrameSchema(
+    {
+        "ts": Column(IST_TS),  # minute start
+        "source": Column(str),
+        "instrument": Column(str),
+        "open": _price(),
+        "high": _price(),
+        "low": _price(),
+        "close": _price(),
+        "volume": Column(float, _nonneg, nullable=True),
+        "oi": Column(float, _nonneg, nullable=True),
+        "bid": _price(nullable=True),
+        "ask": _price(nullable=True),
+        "ticks": Column("int64", _pos),
+    },
+    checks=[Check(_high_ge_low, error="high < low")],
+    unique=["ts", "source", "instrument"],
+    strict=True,
+    coerce=True,
+)

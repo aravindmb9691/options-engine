@@ -217,3 +217,210 @@ def snapshot_loop(
     """Snapshot every N minutes during market hours; exits cleanly if Kite is unavailable."""
     store, _ = _ctx()
     kite_chain.loop(store, every_minutes=every)
+
+
+# --- broker login, FYERS data, tick recorders ---------------------------------------------------
+login_app = typer.Typer(no_args_is_help=True)
+fyers_app = typer.Typer(no_args_is_help=True)
+ticks_app = typer.Typer(no_args_is_help=True)
+app.add_typer(
+    login_app, name="login", help="Daily Kite / FYERS login (tokens expire each morning)."
+)
+app.add_typer(
+    fyers_app, name="fyers", help="FYERS on-demand candles, expired-F&O prefetch, chains."
+)
+app.add_typer(ticks_app, name="ticks", help="Live tick recorders (Kite, FYERS) and 1-minute bars.")
+
+
+def _load_env() -> None:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+
+
+@login_app.command("kite")
+def login_kite() -> None:
+    """Print the Kite login URL, then paste the redirect URL (or request_token)."""
+    from engine.data import login
+
+    _load_env()
+    typer.echo(f"Open and log in:\n{login.kite_login_url()}\n")
+    pasted = typer.prompt("Paste the full redirect URL (or request_token)")
+    who = login.kite_exchange(pasted, Paths.default())
+    typer.echo(f"Kite token saved ({who}); valid until tomorrow ~06:00 IST.")
+
+
+@login_app.command("fyers")
+def login_fyers() -> None:
+    """Print the FYERS login URL, then paste the redirect URL (or auth_code)."""
+    from engine.data import login
+
+    _load_env()
+    typer.echo(f"Open and log in:\n{login.fyers_login_url()}\n")
+    pasted = typer.prompt("Paste the full redirect URL (or auth_code)")
+    login.fyers_exchange(pasted, Paths.default())
+    typer.echo("FYERS token saved; valid until tomorrow ~06:30 IST.")
+
+
+@login_app.command("status")
+def login_status() -> None:
+    """Which broker tokens are valid right now."""
+    from engine.data import tokens
+
+    for b in ("kite", "fyers"):
+        typer.echo(f"{b:6} {'valid' if tokens.load(Paths.default(), b) else 'MISSING / expired'}")
+
+
+def _fyers() -> tuple[Store, Manifest, object]:
+    from engine.data.fyers_api import FyersApi
+
+    _load_env()
+    store, manifest = _ctx()
+    return store, manifest, FyersApi.from_env(store.paths)
+
+
+@fyers_app.command("candles")
+def fyers_candles(
+    symbol: str = typer.Option(
+        ..., "--symbol", help="SBIN, NIFTY, or a FYERS symbol like NSE:SBIN25MAR320PE"
+    ),
+    resolution: str = typer.Option("15", "--res", help="1,3,5,15,30,60,D ..."),
+    start: str = FROM,
+    end: str | None = TO,
+    expired: bool = typer.Option(False, "--expired", help="Expired F&O contract"),
+    greeks: bool = typer.Option(False, "--greeks", help="Include IV/greeks (expired F&O only)"),
+    offline: bool = typer.Option(False, "--offline", help="Cache only, no requests"),
+) -> None:
+    """On-demand candles: downloads only missing chunks, then prints a summary."""
+    from engine.data import fyers_history
+
+    if offline:
+        store, manifest = _ctx()
+        api = None
+    else:
+        store, manifest, api = _fyers()
+    s, e = _range(start, end)
+    df = fyers_history.get_candles(
+        api,
+        store,
+        manifest,
+        symbol,
+        resolution,
+        s,
+        e,  # type: ignore[arg-type]
+        expired=True if expired else None,
+        greeks=greeks,
+        offline=offline,
+    )
+    typer.echo(
+        f"{fyers_history.fyers_symbol(symbol)} res={resolution}: {len(df)} candles"
+        + (f" {df['ts'].min()} .. {df['ts'].max()}" if len(df) else "")
+    )
+
+
+SYMBOLS_FILE = typer.Option(
+    ..., "--file", help="Text/CSV file, one NSE symbol per line (e.g. Nifty 500/1000 list)"
+)
+
+
+@fyers_app.command("equities")
+def fyers_equities(
+    symbols_file: Path = SYMBOLS_FILE,
+    resolution: str = typer.Option("D", "--res"),
+    start: str = FROM,
+    end: str | None = TO,
+) -> None:
+    """Bulk equity/index candles for a symbol list (for volatility calculations)."""
+    from engine.data import fyers_history
+
+    store, manifest, api = _fyers()
+    s, e = _range(start, end)
+    names = [ln.split(",")[0].strip().upper() for ln in symbols_file.read_text().splitlines()]
+    names = [n for n in names if n and n != "SYMBOL"]
+    for i, n in enumerate(names, 1):
+        df = fyers_history.get_candles(api, store, manifest, n, resolution, s, e)  # type: ignore[arg-type]
+        typer.echo(f"[{i}/{len(names)}] {n}: {len(df)} candles")
+
+
+@fyers_app.command("prefetch")
+def fyers_prefetch(start: str = FROM, end: str | None = TO) -> None:
+    """Bulk-cache EXPIRED option candles for the universe (config fyers.prefetch). Resumable."""
+    from engine.data import fyers_history
+
+    store, manifest, api = _fyers()
+    stats = fyers_history.prefetch(api, store, manifest, *_range(start, end))  # type: ignore[arg-type]
+    typer.echo(stats)
+
+
+@fyers_app.command("chain")
+def fyers_chain_cmd(
+    loop: bool = typer.Option(False, "--loop", help="Every N minutes in market hours"),
+) -> None:
+    """FYERS option-chain snapshot(s) with IV + greeks -> chain_snapshots_fyers."""
+    from engine.data import fyers_chain
+
+    _load_env()
+    store, _ = _ctx()
+    with NseClient() as client:
+        hol = nse_holidays.load(store, today_ist().year, client)
+    if loop:
+        fyers_chain.loop(store, hol)
+    else:
+        typer.echo(f"{fyers_chain.snapshot_once(None, store, holidays=hol)} rows")
+
+
+def _trading_day_fn(store: Store) -> Callable[[date], bool]:
+    from engine.data.common import is_candidate_session
+
+    cache: dict[int, set[date]] = {}
+
+    def fn(d: date) -> bool:
+        if d.year not in cache:
+            try:
+                with NseClient() as client:
+                    cache[d.year] = set(nse_holidays.load(store, d.year, client))
+            except Exception:
+                cache[d.year] = set()
+        return is_candidate_session(d) and d not in cache[d.year]
+
+    return fn
+
+
+@ticks_app.command("record")
+def ticks_record(
+    source: str = typer.Argument(..., help="kite | fyers"),
+    once: bool = typer.Option(False, "--once", help="Only today's session, then exit"),
+) -> None:
+    """Record live ticks every trading day (runs forever unless --once)."""
+    from engine.data import streams
+
+    _load_env()
+    store, _ = _ctx()
+    stream = streams.KiteStream(store) if source == "kite" else streams.FyersStream(store)
+    if once:
+        streams.run_session(store, stream, today_ist())
+    else:
+        streams.daemon(store, stream, _trading_day_fn(store))
+
+
+@ticks_app.command("bars")
+def ticks_bars(source: str = typer.Argument(...), start: str = FROM, end: str | None = TO) -> None:
+    """(Re)build 1-minute bars from recorded ticks."""
+    from engine.data import ticks
+
+    store, _ = _ctx()
+    for d in sessions(*_range(start, end)):
+        n = ticks.build_bars(store, source, d)
+        if n:
+            typer.echo(f"{d} {source}: {n} bars")
+
+
+@ticks_app.command("prune")
+def ticks_prune(
+    source: str = typer.Argument(...), keep_days: int = typer.Option(None, "--keep-days")
+) -> None:
+    """Delete raw tick partitions older than the retention window (bars must exist)."""
+    from engine.data import ticks
+
+    store, _ = _ctx()
+    typer.echo(f"removed {ticks.prune(store, source, today_ist(), keep_days)} day(s)")

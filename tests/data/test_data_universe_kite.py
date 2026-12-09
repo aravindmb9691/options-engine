@@ -52,9 +52,10 @@ def test_noop_when_market_closed(store: Store) -> None:
 def test_noop_without_credentials(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("KITE_API_KEY", raising=False)
     monkeypatch.delenv("KITE_ACCESS_TOKEN", raising=False)
+    monkeypatch.setenv("ENGINE_DATA_DIR", str(store.paths.root))
     res = kite_chain.snapshot_once(store, now=OPEN)
     assert res.status == "skipped"
-    assert res.reason.startswith(kite_chain.NOT_AVAILABLE) and "KITE_ACCESS_TOKEN" in res.reason
+    assert res.reason.startswith(kite_chain.NOT_AVAILABLE) and "Kite token" in res.reason
     assert not store.partitions("chain_snapshots")
 
 
