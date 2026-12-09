@@ -1,0 +1,30 @@
+# Server runtime for the data pipeline. Usage (on the server, in the repo folder):
+#   docker compose up -d --build                     # start recorders + chain snapshots
+#   docker compose run --rm -it jobs login kite      # every morning (also: login fyers)
+#   docker compose run --rm jobs fyers prefetch --from 2018-10-01
+#   docker compose logs -f kite-ticks
+x-data: &data
+  build: .
+  env_file: .env
+  environment: [TZ=Asia/Kolkata, LOG_JSON=1]
+  volumes: ["./data:/app/data"]
+  restart: unless-stopped
+  mem_limit: 2g
+
+services:
+  kite-ticks:
+    <<: *data
+    command: ["ticks", "record", "kite"]
+  fyers-ticks:
+    <<: *data
+    command: ["ticks", "record", "fyers"]
+  fyers-chain:
+    <<: *data
+    mem_limit: 1g
+    command: ["fyers", "chain", "--loop"]
+  jobs:                       # one-off commands: docker compose run --rm jobs <command>
+    <<: *data
+    restart: "no"
+    mem_limit: 6g
+    profiles: ["jobs"]
+    command: ["status"]
