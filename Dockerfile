@@ -7,7 +7,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.5.11 /uv /usr/local/bin/uv
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-install-project --extra data --extra broker --extra tracking
-COPY engine ./engine
+COPY src ./src
 COPY config ./config
 RUN uv sync --frozen --extra data --extra broker --extra tracking
 ENV PATH="/opt/venv/bin:$PATH"

@@ -5,8 +5,8 @@ One user (me). Cheap to run (Hostinger Ubuntu VPS running Docker; budget < ₹2,
 Full design: `docs/SPEC.md`. Build order and milestone prompts: `docs/BUILD_PLAN.md`.
 
 ## Non-negotiables (never violate, even if asked casually in a prompt)
-1. **The LLM never sizes positions or places orders.** Sizing and limits live only in `engine/risk/` as pure, tested Python.
-2. **Every live order goes through the approval queue** (`engine/execution/approvals.py`). Default broker is `PaperBroker`. `LiveBroker` requires `TRADING_MODE=live` in env AND an approved proposal id.
+1. **The LLM never sizes positions or places orders.** Sizing and limits live only in `src/engine/risk/` as pure, tested Python.
+2. **Every live order goes through the approval queue** (`src/engine/execution/approvals.py`). Default broker is `PaperBroker`. `LiveBroker` requires `TRADING_MODE=live` in env AND an approved proposal id.
 3. **No averaging down / no re-entry in the same underlying + series after a loss.** Enforced in `risk/rules.py`, covered by tests.
 4. **Stock options are physically settled.** Any long/short stock option ITM within 2 trading days of expiry must raise a `SafetyExit`.
 5. **No secrets in the repo.** Keys come from env (server: root-only `.env` / Docker secrets). `.env` is gitignored. Never print tokens in logs.
@@ -15,26 +15,28 @@ Full design: `docs/SPEC.md`. Build order and milestone prompts: `docs/BUILD_PLAN
 8. Changes to `risk/`, `execution/`, `backtest/costs.py` require tests in the same PR.
 
 ## Stack & conventions
-- Python 3.12, `uv` for deps, `ruff` (lint+format), `mypy --strict` on `engine/risk` and `engine/execution`, `pytest`.
+- Python 3.12, `uv` for deps, `ruff` (lint+format), `mypy --strict` on `src/engine/risk` and `src/engine/execution`, `pytest`.
 - Data: Postgres (prod), DuckDB/Parquet for research; `polars` or `pandas`; pydantic models for all domain objects.
 - API: FastAPI. UI v0: Streamlit (`app/`). Bot: python-telegram-bot. Scheduler: APScheduler.
 - Models: `arch` (GARCH), HAR-RV (own impl), `lightgbm`, `py_vollib` (IV/greeks).
-- LLM: Anthropic SDK behind `engine/llm/client.py` (one wrapper; model names in config, cheap model for tagging, stronger model for briefs).
-- Type hints everywhere; small pure functions; no notebooks in `engine/` (notebooks go in `research/`).
+- LLM: Anthropic SDK behind `src/engine/llm/client.py` (one wrapper; model names in config, cheap model for tagging, stronger model for briefs).
+- Type hints everywhere; small pure functions; no notebooks in `src/engine/` (notebooks go in `research/`).
 
 ## Tooling decisions (keep it light)
 - Orchestration: plain Python CLIs (Typer) + APScheduler/cron. No Kedro/Airflow. Revisit Prefect/Dagster only if >10 interdependent jobs or painful backfills.
 - Experiment tracking: MLflow with a local SQLite backend (`mlruns.db`, gitignored) for every backtest/model run: params, git SHA, data range, gate metrics, report artifact.
 - Data validation: pandera schemas on every ingested table (bhavcopy, events, chain snapshots); fail loudly.
-- Logging: structlog (JSON on the server). Config: YAML in `config/` loaded via engine/config.py.
+- Logging: structlog (JSON on the server). Config: YAML in `config/` loaded via `src/engine/config.py`.
 
 ## MCP servers (`.mcp.json`, project scope)
-- `kite` — Zerodha's hosted Kite MCP (`https://mcp.kite.trade/mcp`). Use it to read holdings, positions, margins, orders and quotes while building and testing. Per Zerodha it is read-only except GTT orders. **Never place, modify or delete GTT orders through MCP**; all orders go through `engine/execution` with approval.
+- `kite` — Zerodha's hosted Kite MCP (`https://mcp.kite.trade/mcp`). Use it to read holdings, positions, margins, orders and quotes while building and testing. Per Zerodha it is read-only except GTT orders. **Never place, modify or delete GTT orders through MCP**; all orders go through `src/engine/execution` with approval.
 - `github` — GitHub's remote MCP (issues, PRs, CI status). Needs `GITHUB_PAT` exported in the shell that launches Claude Code (fine-grained token, this repo only). The `gh` CLI is also fine.
 
 ## Layout
+The package lives in `src/engine/` (src layout; import name stays `engine`). Short paths like
+`risk/rules.py` or `engine/risk/` in docs mean `src/engine/...`.
 ```
-engine/
+src/engine/
   data/        ingest: nse_bhavcopy, nse_events, nse_banlist, vix, macro, news, kite
   features/    vol (RV, IV, IVP, term structure, skew), events, flows, sentiment
   models/      vol_forecast (HAR-RV, GARCH), event_move, regime, sentiment
@@ -76,7 +78,7 @@ data/journal/  my historical P&L exports (gitignored if they contain account dat
 - `uv run python -m engine.data fyers candles --symbol SBIN --res 15 --from 2025-11-01` (on-demand, cached)
 - `uv run python -m engine.data fyers prefetch --from 2018-10-01` (expired options while on Prime)
 - `uv run python -m engine.data ticks record kite|fyers` (server, via docker compose)
-- FYERS is used for DATA ONLY: `engine/data/fyers_api.py` whitelists read-only methods.
+- FYERS is used for DATA ONLY: `src/engine/data/fyers_api.py` whitelists read-only methods.
 
 ## Working style for Claude
 - Use plan mode for anything touching >2 files; propose the plan before editing.

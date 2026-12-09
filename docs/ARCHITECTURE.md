@@ -11,7 +11,7 @@ options-engine/
 ├── docs/                SPEC · BUILD_PLAN · DATA · ARCHITECTURE · OPERATIONS
 ├── infra/               SERVER.md (runbook)
 ├── kb/                  playbook.md · research/strategy_evidence.md · sources/ (gitignored)
-├── engine/              the Python package (to move to src/engine — see §4)
+├── src/engine/          the Python package (src layout, M1.5)
 │   ├── data/       ✅ NSE · FYERS · Kite · ticks · store · schemas · manifest · login · CLI
 │   ├── features/   🟡 signals.py
 │   ├── risk/       ✅ rules.py (sizing 2.5%/₹20k, caps, no averaging/re-entry, safety exits)
@@ -44,7 +44,7 @@ one-off/cron `jobs` container for backfills, prefetch, bars, prune. See docs/OPE
 ## 3. Validation against published practice (Dec 2026)
 | Area | Ours | Reference | Verdict |
 |---|---|---|---|
-| Package layout | flat `engine/` | Python Packaging Guide: src layout prevents importing the uninstalled copy | 🟡 move to `src/` |
+| Package layout | `src/engine` | Python Packaging Guide: src layout prevents importing the uninstalled copy | ✅ (M1.5) |
 | Data layers | raw → validated parquet → derived | Databricks medallion: bronze/silver/gold | ✅; separate gold later |
 | DS conventions | raw immutable, data gitignored, .env secrets, notebooks vs package | Cookiecutter Data Science | ✅ |
 | Strategy flow | universe → signals → selector/strategy → risk → execution | QuantConnect LEAN algorithm framework | ✅ (risk engine owns sizing, by design) |

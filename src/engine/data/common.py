@@ -18,7 +18,7 @@ import pandas as pd
 from engine import config
 
 IST = ZoneInfo("Asia/Kolkata")
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[3]  # src/engine/data/common.py -> repo
 
 
 def data_cfg() -> dict[str, Any]:
